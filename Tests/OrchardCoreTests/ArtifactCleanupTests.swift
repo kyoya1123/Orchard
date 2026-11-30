@@ -15,7 +15,8 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
 
     func fixture(existing: Bool = true, realGit: Bool = false,
                  closeWindow: @escaping @Sendable (String, String, String?, Bool) async throws -> Void = { _, _, _, _ in },
-                 closeDeletedWindows: @escaping @Sendable (String) async throws -> Void = { _ in }) throws -> Fixture {
+                 closeDeletedWindows: @escaping @Sendable (String) async throws -> Void = { _ in },
+                 activeRunDestinations: @escaping @Sendable () -> Set<String> = { [] }) throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Orchard Cleanup Tests-\(UUID().uuidString)").resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
@@ -33,7 +34,8 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         let worker = ArtifactCleanup(store: store, derivedData: root.appendingPathComponent("DerivedData"),
             devices: root.appendingPathComponent("Devices"),
             toolchain: AndroidToolchain(home: root, environment: [:]), now: { date },
-            closeWindow: closeWindow, closeDeletedWindows: closeDeletedWindows, command: { tool, args in
+            closeWindow: closeWindow, closeDeletedWindows: closeDeletedWindows,
+            activeRunDestinations: activeRunDestinations, command: { tool, args in
                 if realGit && tool == "/usr/bin/git" {
                     return try await ProcessRunner.run(executableURL: URL(fileURLWithPath: tool),
                         arguments: args, currentDirectoryURL: nil)
@@ -97,6 +99,43 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         let calls = await f.commands.verbs
         XCTAssertFalse(calls.contains { ["shutdown", "delete"].contains($0) })
         XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "booted-or-transitioning" && $0.outcome == "preserved" })
+    }
+
+    func testIdleBootedDeviceOfMergedWorktreeIsStoppedAndRemoved() async throws {
+        let f = try fixture()
+        let id = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedMergedGrace + 60)
+        await f.commands.setMerge("feature", worktree: f.owner.worktreePath)
+        let preview = await f.worker.run(apply: false, discover: false)
+        XCTAssertTrue(preview.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "would-remove" })
+        var calls = await f.commands.verbs
+        XCTAssertFalse(calls.contains("shutdown"))
+
+        let report = await f.worker.run(apply: true, discover: false)
+        XCTAssertNil(report.error)
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" })
+        calls = await f.commands.verbs
+        XCTAssertEqual(calls.filter { ["shutdown", "delete"].contains($0) }, ["shutdown", "delete"])
+    }
+
+    func testBootedDeviceOfMergedWorktreeIsPreservedWhenRecentOrAttachedOrUnmerged() async throws {
+        let idle = ArtifactCleanup.bootedMergedGrace + 60
+        let cases: [(mode: String, age: TimeInterval, attached: Bool)] = [
+            ("feature", ArtifactCleanup.bootedMergedGrace - 60, false),
+            ("feature", idle, true),
+            ("dirty", idle, false),
+            ("unmerged", idle, false),
+        ]
+        for (mode, age, attached) in cases {
+            let runs = RunDestinations()
+            let f = try fixture(activeRunDestinations: { runs.ids })
+            let id = try await simulator(f, state: "Booted", age: age)
+            if attached { runs.ids = [id] }
+            await f.commands.setMerge(mode, worktree: f.owner.worktreePath)
+            let report = await f.worker.run(apply: true, discover: false)
+            let calls = await f.commands.verbs
+            XCTAssertFalse(calls.contains { ["shutdown", "delete"].contains($0) }, "\(mode) \(age)")
+            XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "booted-or-transitioning" && $0.outcome == "preserved" }, "\(mode) \(age)")
+        }
     }
 
     func testBootedDeviceOfFolderReusedForAnotherBranchIsOnlyStopped() async throws {
@@ -544,6 +583,10 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
 actor ClosedWindows {
     var items: [String] = []
     func add(_ item: String) { items.append(item) }
+}
+
+final class RunDestinations: @unchecked Sendable {
+    var ids: Set<String> = []
 }
 
 actor CleanupCommands {
