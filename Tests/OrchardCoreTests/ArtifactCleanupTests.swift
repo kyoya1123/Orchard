@@ -102,7 +102,8 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
     }
 
     func testIdleBootedDeviceOfMergedWorktreeIsStoppedAndRemoved() async throws {
-        let f = try fixture()
+        let closed = ClosedWindows()
+        let f = try fixture(closeWindow: { name, _, _, _ in await closed.add(name) })
         let id = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedMergedGrace + 60)
         await f.commands.setMerge("feature", worktree: f.owner.worktreePath)
         let preview = await f.worker.run(apply: false, discover: false)
@@ -115,6 +116,8 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" })
         calls = await f.commands.verbs
         XCTAssertEqual(calls.filter { ["shutdown", "delete"].contains($0) }, ["shutdown", "delete"])
+        let windows = await closed.items
+        XCTAssertEqual(windows, ["feature-example"])
     }
 
     func testBootedDeviceOfMergedWorktreeIsPreservedWhenRecentOrAttachedOrUnmerged() async throws {
