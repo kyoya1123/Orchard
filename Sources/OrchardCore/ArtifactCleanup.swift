@@ -33,9 +33,17 @@ public struct ArtifactCleanup: Sendable {
     let closeDeletedWindows: @Sendable (String) async throws -> Void
     let windowAccess: (@Sendable () async -> CleanupReport.Action?)?
     let runtimeMaintenance: (@Sendable () async -> CleanupReport.Action?)?
+    let activeRunDestinations: @Sendable () -> Set<String>
     static let retention: TimeInterval = 7 * 86400
     static let templateRetention: TimeInterval = 30 * 86400
     static let simulatorRetention: TimeInterval = 86400
+    static let bootedMergedGrace: TimeInterval = 3600
+
+    static func liveRunDestinations() -> Set<String> {
+        Set(RunStore.shared.loadAll().filter { record in
+            record.status == .running && (record.pid.map { kill($0, 0) == 0 || errno == EPERM } ?? false)
+        }.map(\.destination.id))
+    }
 
     public init() {
         self.init(store: ArtifactStore(),
@@ -55,6 +63,7 @@ public struct ArtifactCleanup: Sendable {
          closeWindow: @escaping @Sendable (String, String, String?, Bool) async throws -> Void = { _, _, _, _ in },
          closeDeletedWindows: @escaping @Sendable (String) async throws -> Void = { _ in },
          windowAccess: (@Sendable () async -> CleanupReport.Action?)? = nil,
+         activeRunDestinations: @escaping @Sendable () -> Set<String> = { ArtifactCleanup.liveRunDestinations() },
          command: @escaping Command = { executable, arguments in
              // CoreSimulator, ADB and avdmanager IPC can stall indefinitely at
              // background QoS. The collector stays low priority; these clients do not.
@@ -73,6 +82,7 @@ public struct ArtifactCleanup: Sendable {
         self.closeDeletedWindows = closeDeletedWindows
         self.windowAccess = windowAccess
         self.runtimeMaintenance = runtimeMaintenance
+        self.activeRunDestinations = activeRunDestinations
     }
 
     struct Settings: Codable { var excludedPaths: [String] = [] }
@@ -392,19 +402,34 @@ public struct ArtifactCleanup: Sendable {
         return try await git(owner.repositoryPath, ["merge-base", head, base]) == head
     }
 
+    private func allOwnersMerged(_ record: ArtifactSimulator) async throws -> Bool {
+        var live = 0
+        for owner in record.owners where try worktreeExists(owner) {
+            live += 1
+            guard (try? await mergedOwner(owner, simulatorName: record.name)) == true else { return false }
+        }
+        return live > 0
+    }
+
+    /// A fresh worktree with no commits counts as merged, so a booted device is
+    /// collected only when no attached run uses it and it has been idle for a while.
+    private func bootedMergedCollectable(_ record: ArtifactSimulator, _ device: Device) -> Bool {
+        guard let lastUse = lastUse(record, device),
+              lastUse < now().timeIntervalSince1970 - Self.bootedMergedGrace else { return false }
+        return !activeRunDestinations().contains(record.udid)
+    }
+
     private func simulatorReason(_ record: ArtifactSimulator, device: Device) async throws -> String? {
         guard !record.owners.isEmpty else { return nil }
         if try record.owners.allSatisfy({ try !worktreeExists($0) }) { return "missing-worktree" }
         if await branchSwitched(record) { return "branch-switched" }
+        // No fetch/prune or GitHub requests. Missing refs, detached HEAD,
+        // dirty/unmerged owners and uncertain Git results never establish a merge.
+        if try await allOwnersMerged(record) { return "merged-into-cached-origin-default" }
         if let lastUse = lastUse(record, device), lastUse < now().timeIntervalSince1970 - Self.simulatorRetention {
             return "unused-over-1-day"
         }
-        // No fetch/prune or GitHub requests. Missing refs, detached HEAD,
-        // dirty/unmerged owners and uncertain Git results never establish a merge.
-        for owner in record.owners where try worktreeExists(owner) {
-            guard (try? await mergedOwner(owner, simulatorName: record.name)) == true else { return nil }
-        }
-        return "merged-into-cached-origin-default"
+        return nil
     }
 
     struct ExternalUsage {
@@ -538,7 +563,8 @@ public struct ArtifactCleanup: Sendable {
                 current = initial
                 let orphanedBoot = initial.state == "Booted" ? try ownersMissing(entry) : false
                 let switchedBoot = initial.state == "Booted" && !orphanedBoot ? await branchSwitched(entry) : false
-                guard initial.state == "Shutdown" || orphanedBoot || switchedBoot else {
+                let mergedBoot = initial.state == "Booted" && !orphanedBoot && !switchedBoot ? try await allOwnersMerged(entry) : false
+                guard initial.state == "Shutdown" || orphanedBoot || switchedBoot || mergedBoot else {
                     report.actions.append(action("booted-or-transitioning", "preserved")); continue
                 }
                 var leases: [ArtifactLease] = []
@@ -557,10 +583,14 @@ public struct ArtifactCleanup: Sendable {
                       record.owners == entry.owners, record.name == entry.name,
                       let device = try await (apply ? deviceList() : inventory).first(where: { $0.udid == entry.udid }), device.name == record.name else { continue }
                 current = device
-                if device.state == "Booted", try !ownersMissing(record) {
-                    guard await branchSwitched(record) else {
+                let liveBooted = device.state == "Booted" ? try !ownersMissing(record) : false
+                let bootedSwitched = liveBooted ? await branchSwitched(record) : false
+                if liveBooted, !bootedSwitched {
+                    guard bootedMergedCollectable(record, device), try await allOwnersMerged(record) else {
                         report.actions.append(action("booted-or-transitioning", "preserved")); continue
                     }
+                }
+                if bootedSwitched {
                     guard apply else { report.actions.append(action("branch-switched", "would-stop")); continue }
                     await closeWindow(of: device, report: &report)
                     shutdownRequested = true
@@ -576,7 +606,7 @@ public struct ArtifactCleanup: Sendable {
                     report.actions.append(action(lastUse(record, device) == nil ? "unknown-last-use" : "recent-or-unmerged", "preserved")); continue
                 }
                 let booted = device.state == "Booted"
-                guard device.state == "Shutdown" || (booted && reason == "missing-worktree") else {
+                guard device.state == "Shutdown" || (booted && ["missing-worktree", "merged-into-cached-origin-default"].contains(reason)) else {
                     report.actions.append(action("booted-or-transitioning", "preserved")); continue
                 }
                 let switched = reason == "missing-worktree" ? false : await branchSwitched(record)
