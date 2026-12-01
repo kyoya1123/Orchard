@@ -569,6 +569,34 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
     }
 
+    func testProductsAreRemovedOnlyWhenTheirDestinationIsGone() async throws {
+        let f = try fixture()
+        let products = f.root.appendingPathComponent("Products")
+        let liveSimulator = UUID().uuidString
+        await f.commands.add(liveSimulator, name: "iPhone 17 Pro", state: "Shutdown", date: clock)
+        let runningDevice = "00008150-000000000000001E"
+        let deletedSimulator = UUID().uuidString
+        func directory(_ id: String) throws -> URL {
+            let url = products.appendingPathComponent(ArtifactStore.key(id))
+            try FileManager.default.createDirectory(at: url.appendingPathComponent("Debug-iphonesimulator"), withIntermediateDirectories: true)
+            return url
+        }
+        let kept = [try directory(liveSimulator), try directory(runningDevice)]
+        let stale = try directory(deletedSimulator)
+        let worker = ArtifactCleanup(store: f.store, derivedData: f.worker.derivedData, devices: f.worker.devices,
+                                     products: products, activeRunDestinations: { [runningDevice] },
+                                     command: { try await f.commands.run($0, $1) })
+
+        let preview = await worker.run(apply: false, discover: false, scope: .devices)
+        XCTAssertEqual(preview.actions.filter { $0.reason == "missing-destination" }.map(\.outcome), ["would-remove"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stale.path))
+
+        let report = await worker.run(apply: true, discover: false, scope: .devices)
+        XCTAssertTrue(report.actions.contains { $0.target == stale.path && $0.outcome == "removed" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(kept.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
     func testOrphanOwnershipUsesPathBoundariesAndRecordedCodexAssociation() throws {
         let f = try fixture()
         let main = ArtifactOwner(projectPath: f.owner.repositoryPath + "/App.xcodeproj",

@@ -26,6 +26,7 @@ public struct ArtifactCleanup: Sendable {
     let derivedData: URL
     let devices: URL
     let sourcePackages: URL?
+    let products: URL?
     let toolchain: AndroidToolchain
     let command: Command
     let now: @Sendable () -> Date
@@ -50,13 +51,14 @@ public struct ArtifactCleanup: Sendable {
                   derivedData: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Developer/Xcode/DerivedData"),
                   devices: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Developer/CoreSimulator/Devices"),
                   sourcePackages: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Orchard/SourcePackages-v1"),
+                  products: XcslotBuilder.defaultProductsRoot,
                   runtimeMaintenance: { await SimulatorBaseService().maintain() },
                   closeWindow: { try await DeviceWindowCloser.close(name: $0, runtime: $1, deviceType: $2, uniqueDevice: $3) },
                   closeDeletedWindows: { try await DeviceWindowCloser.closeDeleted(name: $0) },
                   windowAccess: { DeviceWindowCloser.accessReport() })
     }
 
-    init(store: ArtifactStore, derivedData: URL, devices: URL, sourcePackages: URL? = nil,
+    init(store: ArtifactStore, derivedData: URL, devices: URL, sourcePackages: URL? = nil, products: URL? = nil,
          toolchain: AndroidToolchain = AndroidToolchain(),
          now: @escaping @Sendable () -> Date = { Date() },
          runtimeMaintenance: (@Sendable () async -> CleanupReport.Action?)? = nil,
@@ -75,6 +77,7 @@ public struct ArtifactCleanup: Sendable {
         self.derivedData = derivedData
         self.devices = devices
         self.sourcePackages = sourcePackages
+        self.products = products
         self.toolchain = toolchain
         self.now = now
         self.command = command
@@ -118,6 +121,7 @@ public struct ArtifactCleanup: Sendable {
                 if let windowAccess, let access = await windowAccess() { report.actions.append(access) }
                 if apply, let runtimeMaintenance, let action = await runtimeMaintenance() { report.actions.append(action) }
                 try await cleanSimulators(settings: settings, apply: apply, report: &report)
+                try await cleanProducts(apply: apply, report: &report)
             }
             if [.all, .devices, .emulators].contains(scope) {
                 await AVDCleanup(toolchain: toolchain, command: command)
@@ -316,6 +320,28 @@ public struct ArtifactCleanup: Sendable {
             } catch {
                 report.actions.append(.init(target: directory.path, reason: String(describing: error), outcome: "preserved"))
             }
+        }
+    }
+
+    /// Branch Simulators are deleted per worktree, so keying products by
+    /// destination alone left a copy per deleted device until the 7-day prune.
+    private func cleanProducts(apply: Bool, report: inout CleanupReport) async throws {
+        guard let products, FileManager.default.fileExists(atPath: products.path) else { return }
+        let names = try FileManager.default.contentsOfDirectory(atPath: products.path).filter { $0.count == 64 }.sorted()
+        guard !names.isEmpty else { return }
+        let destinations = try await deviceList().map(\.udid) + activeRunDestinations()
+        let keep = Set(destinations.map { ArtifactStore.key($0) })
+        for name in names where !keep.contains(name) {
+            let directory = products.appendingPathComponent(name)
+            if apply {
+                do {
+                    try FileManager.default.removeItem(at: directory)
+                } catch {
+                    report.actions.append(.init(target: directory.path, reason: String(describing: error), outcome: "preserved"))
+                    continue
+                }
+            }
+            report.actions.append(.init(target: directory.path, reason: "missing-destination", outcome: apply ? "removed" : "would-remove"))
         }
     }
 
