@@ -16,7 +16,8 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
     func fixture(existing: Bool = true, realGit: Bool = false,
                  closeWindow: @escaping @Sendable (String, String, String?, Bool) async throws -> Void = { _, _, _, _ in },
                  closeDeletedWindows: @escaping @Sendable (String) async throws -> Void = { _ in },
-                 activeRunDestinations: @escaping @Sendable () -> Set<String> = { [] }) throws -> Fixture {
+                 activeRuns: @escaping @Sendable () -> [ArtifactCleanup.LiveRun] = { [] },
+                 stopRun: @escaping @Sendable (ArtifactCleanup.LiveRun) async -> Bool = { _ in true }) throws -> Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("Orchard Cleanup Tests-\(UUID().uuidString)").resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
@@ -35,7 +36,7 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
             devices: root.appendingPathComponent("Devices"),
             toolchain: AndroidToolchain(home: root, environment: [:]), now: { date },
             closeWindow: closeWindow, closeDeletedWindows: closeDeletedWindows,
-            activeRunDestinations: activeRunDestinations, command: { tool, args in
+            activeRuns: activeRuns, stopRun: stopRun, command: { tool, args in
                 if realGit && tool == "/usr/bin/git" {
                     return try await ProcessRunner.run(executableURL: URL(fileURLWithPath: tool),
                         arguments: args, currentDirectoryURL: nil)
@@ -122,23 +123,110 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
 
     func testBootedDeviceOfMergedWorktreeIsPreservedWhenRecentOrAttachedOrUnmerged() async throws {
         let idle = ArtifactCleanup.bootedMergedGrace + 60
-        let cases: [(mode: String, age: TimeInterval, attached: Bool)] = [
-            ("feature", ArtifactCleanup.bootedMergedGrace - 60, false),
-            ("feature", idle, true),
-            ("dirty", idle, false),
-            ("unmerged", idle, false),
+        let cases: [(mode: String, age: TimeInterval, attached: Bool, foreignRun: Bool)] = [
+            ("feature", ArtifactCleanup.bootedMergedGrace - 60, false, false),
+            ("feature", ArtifactCleanup.bootedMergedGrace - 60, true, false),
+            ("fresh", idle, true, false),
+            ("feature", idle, true, true),
+            ("dirty", idle, false, false),
+            ("dirty", idle, true, false),
+            ("unmerged", idle, false, false),
+            ("unmerged", idle, true, false),
         ]
-        for (mode, age, attached) in cases {
-            let runs = RunDestinations()
-            let f = try fixture(activeRunDestinations: { runs.ids })
+        for (mode, age, attached, foreignRun) in cases {
+            let runs = AttachedRuns()
+            let f = try fixture(activeRuns: { runs.items }, stopRun: { _ in runs.stopped = true; return true })
             let id = try await simulator(f, state: "Booted", age: age)
-            if attached { runs.ids = [id] }
+            if attached {
+                runs.items = [.init(id: "run", pid: 4242, destination: id,
+                                    projectFilePath: foreignRun ? "/elsewhere/App.xcodeproj" : f.owner.projectPath)]
+            }
             await f.commands.setMerge(mode, worktree: f.owner.worktreePath)
             let report = await f.worker.run(apply: true, discover: false)
             let calls = await f.commands.verbs
-            XCTAssertFalse(calls.contains { ["shutdown", "delete"].contains($0) }, "\(mode) \(age)")
-            XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "booted-or-transitioning" && $0.outcome == "preserved" }, "\(mode) \(age)")
+            let label = "\(mode) \(age) attached=\(attached) foreign=\(foreignRun)"
+            XCTAssertFalse(runs.stopped, label)
+            XCTAssertFalse(calls.contains { ["shutdown", "delete"].contains($0) }, label)
+            XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "booted-or-transitioning" && $0.outcome == "preserved" }, label)
         }
+    }
+
+    func testAttachedRunOfMergedBranchIsStoppedBeforeItsDeviceIsRemoved() async throws {
+        let closed = ClosedWindows()
+        let runs = AttachedRuns()
+        let f = try fixture(closeWindow: { name, _, _, _ in await closed.add(name) },
+                            activeRuns: { runs.items },
+                            stopRun: { _ in
+                                await runs.commands?.note("stop")
+                                await runs.commands?.removeProcesses(["4242", "4243"])
+                                return true
+                            })
+        runs.commands = f.commands
+        let id = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedMergedGrace + 60)
+        runs.items = [.init(id: "run", pid: 4242, destination: id, projectFilePath: f.owner.projectPath)]
+        await f.commands.setMerge("feature", worktree: f.owner.worktreePath)
+        await f.commands.addProcess("4242", path: f.owner.worktreePath)
+        await f.commands.addProcess("4243", path: f.owner.worktreePath)
+
+        let preview = await f.worker.run(apply: false, discover: false)
+        XCTAssertTrue(preview.actions.contains { $0.target == "run" && $0.outcome == "would-stop" })
+        XCTAssertTrue(preview.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "would-remove" })
+        var calls = await f.commands.verbs
+        XCTAssertFalse(calls.contains { ["stop", "shutdown", "delete"].contains($0) })
+
+        let report = await f.worker.run(apply: true, discover: false)
+        XCTAssertNil(report.error)
+        XCTAssertTrue(report.actions.contains { $0.target == "run" && $0.outcome == "stopped" })
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" })
+        calls = await f.commands.verbs
+        XCTAssertEqual(calls.filter { ["stop", "shutdown", "delete"].contains($0) }, ["stop", "shutdown", "delete"])
+        let windows = await closed.items
+        XCTAssertEqual(windows, ["feature-example"])
+    }
+
+    func testDeviceIsKeptWhenItsAttachedRunDoesNotStop() async throws {
+        let runs = AttachedRuns()
+        let f = try fixture(activeRuns: { runs.items }, stopRun: { _ in
+            await runs.commands?.note("stop")
+            return false
+        })
+        runs.commands = f.commands
+        let id = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedMergedGrace + 60)
+        runs.items = [.init(id: "run", pid: 4242, destination: id, projectFilePath: f.owner.projectPath)]
+        await f.commands.setMerge("feature", worktree: f.owner.worktreePath)
+
+        let report = await f.worker.run(apply: true, discover: false)
+        let calls = await f.commands.verbs
+        XCTAssertEqual(calls.filter { ["stop", "shutdown", "delete"].contains($0) }, ["stop"])
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "run-stop-unconfirmed: run" && $0.outcome == "preserved" })
+    }
+
+    func testMergedWorktreeOpenInAnotherProcessDoesNotKeepItsDevice() async throws {
+        for state in ["Booted", "Shutdown"] {
+            let runs = AttachedRuns()
+            let f = try fixture(activeRuns: { runs.items })
+            let id = try await simulator(f, state: state, age: ArtifactCleanup.bootedMergedGrace + 60)
+            if state == "Booted" {
+                runs.items = [.init(id: "run", pid: 4242, destination: id, projectFilePath: f.owner.projectPath)]
+            }
+            await f.commands.setMerge("feature", worktree: f.owner.worktreePath)
+            await f.commands.addProcess("777", path: f.owner.worktreePath)
+
+            let report = await f.worker.run(apply: true, discover: false)
+            XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" }, state)
+        }
+    }
+
+    func testMergedDeviceWithItsDataOpenElsewhereIsKept() async throws {
+        let f = try fixture()
+        let id = try await simulator(f, age: ArtifactCleanup.bootedMergedGrace + 60)
+        await f.commands.setMerge("feature", worktree: f.owner.worktreePath)
+        await f.commands.setOpenPath(f.worker.devices.appendingPathComponent(id).appendingPathComponent("data").path)
+
+        let report = await f.worker.run(apply: true, discover: false)
+        let calls = await f.commands.verbs
+        XCTAssertFalse(calls.contains("delete"))
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "external-use" && $0.outcome == "preserved" })
     }
 
     func testBootedDeviceOfFolderReusedForAnotherBranchIsOnlyStopped() async throws {
@@ -173,7 +261,7 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         let kept = try await simulator(same, age: ArtifactCleanup.simulatorRetention + 60)
         await same.commands.setDates(kept, used: nil, booted: nil)
         await same.commands.setOpenPath(same.owner.worktreePath + "/Source.swift")
-        await same.commands.setMerge("feature", worktree: same.owner.worktreePath)
+        await same.commands.setMerge("unmerged", worktree: same.owner.worktreePath)
         let preserved = await same.worker.run(apply: true, discover: false)
         XCTAssertTrue(preserved.actions.contains { $0.target == kept && $0.reason == "external-use" })
     }
@@ -584,7 +672,8 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         let kept = [try directory(liveSimulator), try directory(runningDevice)]
         let stale = try directory(deletedSimulator)
         let worker = ArtifactCleanup(store: f.store, derivedData: f.worker.derivedData, devices: f.worker.devices,
-                                     products: products, activeRunDestinations: { [runningDevice] },
+                                     products: products,
+                                     activeRuns: { [.init(id: "run", pid: 1, destination: runningDevice, projectFilePath: "")] },
                                      command: { try await f.commands.run($0, $1) })
 
         let preview = await worker.run(apply: false, discover: false, scope: .devices)
@@ -616,8 +705,10 @@ actor ClosedWindows {
     func add(_ item: String) { items.append(item) }
 }
 
-final class RunDestinations: @unchecked Sendable {
-    var ids: Set<String> = []
+final class AttachedRuns: @unchecked Sendable {
+    var items: [ArtifactCleanup.LiveRun] = []
+    var stopped = false
+    var commands: CleanupCommands?
 }
 
 actor CleanupCommands {
@@ -637,6 +728,8 @@ actor CleanupCommands {
         processes[pid] = path
         processesSurviveKill = surviveKill
     }
+    func removeProcesses(_ pids: [String]) { pids.forEach { processes.removeValue(forKey: $0) } }
+    func note(_ verb: String) { verbs.append(verb) }
     func setOpenPath(_ path: String) { openPath = path }
     func bootDuringInspection(_ id: String) { bootOnInspection = id }
     func setDates(_ id: String, used: String?, booted: String?) {
@@ -671,6 +764,9 @@ actor CleanupCommands {
         if tool == "/usr/bin/git" {
             if !mergeMode.isEmpty {
                 if args.contains("--show-toplevel") { return mergeWorktree }
+                // The first parent of the oldest listed commit is HEAD only when
+                // HEAD lies on the base's first-parent line.
+                if args.contains("rev-list") { return mergeMode == "fresh" ? "m2 m1\nm1 abc" : "m2 m1\nm1 p1 abc" }
                 if args.contains("symbolic-ref") {
                     if args.contains("refs/remotes/origin/HEAD") { return mergeMode == "missing-remote" ? "" : "refs/remotes/origin/main" }
                     return mergeMode == "detached" ? "" : (mergeMode == "default" ? "refs/heads/main" : (mergeMode == "renamed-branch" ? "refs/heads/other" : "refs/heads/feature/example"))

@@ -34,16 +34,40 @@ public struct ArtifactCleanup: Sendable {
     let closeDeletedWindows: @Sendable (String) async throws -> Void
     let windowAccess: (@Sendable () async -> CleanupReport.Action?)?
     let runtimeMaintenance: (@Sendable () async -> CleanupReport.Action?)?
-    let activeRunDestinations: @Sendable () -> Set<String>
+    let activeRuns: @Sendable () -> [LiveRun]
+    let stopRun: @Sendable (LiveRun) async -> Bool
     static let retention: TimeInterval = 7 * 86400
     static let templateRetention: TimeInterval = 30 * 86400
     static let simulatorRetention: TimeInterval = 86400
     static let bootedMergedGrace: TimeInterval = 3600
 
-    static func liveRunDestinations() -> Set<String> {
-        Set(RunStore.shared.loadAll().filter { record in
-            record.status == .running && (record.pid.map { kill($0, 0) == 0 || errno == EPERM } ?? false)
-        }.map(\.destination.id))
+    struct LiveRun: Sendable, Equatable {
+        let id: String
+        let pid: Int32
+        let destination: String
+        let projectFilePath: String
+    }
+
+    static func liveRuns() -> [LiveRun] {
+        RunStore.shared.loadAll().compactMap { record in
+            guard record.status == .running, let pid = record.pid, kill(pid, 0) == 0 || errno == EPERM else { return nil }
+            return LiveRun(id: record.id, pid: pid, destination: record.destination.id, projectFilePath: record.projectFilePath)
+        }
+    }
+
+    /// Same as `orchard stop`: the run's SIGTERM handler terminates the launched app.
+    static func stop(_ run: LiveRun) async -> Bool {
+        // A recycled PID must not receive the signal.
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(run.pid, &buffer, UInt32(buffer.count)) > 0,
+              URL(fileURLWithPath: String(cString: buffer)).lastPathComponent == "orchard",
+              kill(run.pid, SIGTERM) == 0 else { return false }
+        let deadline = Date().addingTimeInterval(60)
+        while kill(run.pid, 0) == 0 {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return true
     }
 
     public init() {
@@ -65,7 +89,8 @@ public struct ArtifactCleanup: Sendable {
          closeWindow: @escaping @Sendable (String, String, String?, Bool) async throws -> Void = { _, _, _, _ in },
          closeDeletedWindows: @escaping @Sendable (String) async throws -> Void = { _ in },
          windowAccess: (@Sendable () async -> CleanupReport.Action?)? = nil,
-         activeRunDestinations: @escaping @Sendable () -> Set<String> = { ArtifactCleanup.liveRunDestinations() },
+         activeRuns: @escaping @Sendable () -> [LiveRun] = { ArtifactCleanup.liveRuns() },
+         stopRun: @escaping @Sendable (LiveRun) async -> Bool = { await ArtifactCleanup.stop($0) },
          command: @escaping Command = { executable, arguments in
              // CoreSimulator, ADB and avdmanager IPC can stall indefinitely at
              // background QoS. The collector stays low priority; these clients do not.
@@ -85,7 +110,8 @@ public struct ArtifactCleanup: Sendable {
         self.closeDeletedWindows = closeDeletedWindows
         self.windowAccess = windowAccess
         self.runtimeMaintenance = runtimeMaintenance
-        self.activeRunDestinations = activeRunDestinations
+        self.activeRuns = activeRuns
+        self.stopRun = stopRun
     }
 
     struct Settings: Codable { var excludedPaths: [String] = [] }
@@ -329,7 +355,7 @@ public struct ArtifactCleanup: Sendable {
         guard let products, FileManager.default.fileExists(atPath: products.path) else { return }
         let names = try FileManager.default.contentsOfDirectory(atPath: products.path).filter { $0.count == 64 }.sorted()
         guard !names.isEmpty else { return }
-        let destinations = try await deviceList().map(\.udid) + activeRunDestinations()
+        let destinations = try await deviceList().map(\.udid) + activeRuns().map(\.destination)
         let keep = Set(destinations.map { ArtifactStore.key($0) })
         for name in names where !keep.contains(name) {
             let directory = products.appendingPathComponent(name)
@@ -428,21 +454,40 @@ public struct ArtifactCleanup: Sendable {
         return try await git(owner.repositoryPath, ["merge-base", head, base]) == head
     }
 
-    private func allOwnersMerged(_ record: ArtifactSimulator) async throws -> Bool {
+    /// A worktree just created from the default branch is merged too. Only a HEAD
+    /// that reached the base through a merge commit, off its first-parent line,
+    /// shows that the branch's own work was merged.
+    private func ownCommitsMerged(_ owner: ArtifactOwner, simulatorName: String) async throws -> Bool {
+        guard try await mergedOwner(owner, simulatorName: simulatorName) else { return false }
+        let head = try await git(owner.worktreePath, ["rev-parse", "HEAD"])
+        let base = try await git(owner.repositoryPath, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+        let chain = try await git(owner.repositoryPath, ["rev-list", "--first-parent", "--parents", "\(head)..\(base)"])
+        guard let oldest = chain.split(separator: "\n").last?.split(separator: " "), oldest.count >= 2 else { return false }
+        return oldest[1] != head
+    }
+
+    private func allOwnersMerged(_ record: ArtifactSimulator, ownCommits: Bool = false) async throws -> Bool {
         var live = 0
         for owner in record.owners where try worktreeExists(owner) {
             live += 1
-            guard (try? await mergedOwner(owner, simulatorName: record.name)) == true else { return false }
+            let merged = ownCommits ? try? await ownCommitsMerged(owner, simulatorName: record.name)
+                                    : try? await mergedOwner(owner, simulatorName: record.name)
+            guard merged == true else { return false }
         }
         return live > 0
     }
 
-    /// A fresh worktree with no commits counts as merged, so a booted device is
-    /// collected only when no attached run uses it and it has been idle for a while.
-    private func bootedMergedCollectable(_ record: ArtifactSimulator, _ device: Device) -> Bool {
+    /// Returns the attached runs to stop before collection, or nil to keep the device.
+    private func bootedMergedRuns(_ record: ArtifactSimulator, _ device: Device) async throws -> [LiveRun]? {
         guard let lastUse = lastUse(record, device),
-              lastUse < now().timeIntervalSince1970 - Self.bootedMergedGrace else { return false }
-        return !activeRunDestinations().contains(record.udid)
+              lastUse < now().timeIntervalSince1970 - Self.bootedMergedGrace,
+              try await allOwnersMerged(record) else { return nil }
+        let runs = activeRuns().filter { $0.destination == record.udid }
+        guard !runs.isEmpty else { return [] }
+        let projects = Set(record.owners.map(\.projectPath))
+        guard runs.allSatisfy({ projects.contains($0.projectFilePath) }),
+              try await allOwnersMerged(record, ownCommits: true) else { return nil }
+        return runs
     }
 
     private func simulatorReason(_ record: ArtifactSimulator, device: Device) async throws -> String? {
@@ -507,9 +552,10 @@ public struct ArtifactCleanup: Sendable {
     }
 
     /// Files open in a folder reused for another branch belong to that branch's
-    /// session, so they are not evidence that this device is in use.
-    private func simulatorPaths(_ device: Device, _ owners: Set<ArtifactOwner>, branchSwitched: Bool = false) -> [String] {
-        [devices.appendingPathComponent(device.udid).path] + (branchSwitched ? [] : owners.map(\.worktreePath))
+    /// session, and a merged worktree is often still the working directory of the
+    /// agent session that finished it, so neither is evidence that this device is in use.
+    private func simulatorPaths(_ device: Device, _ owners: Set<ArtifactOwner>, includeWorktrees: Bool) -> [String] {
+        [devices.appendingPathComponent(device.udid).path] + (includeWorktrees ? owners.map(\.worktreePath) : [])
     }
 
     /// A booted device counts as current use, except when every owner worktree
@@ -611,10 +657,12 @@ public struct ArtifactCleanup: Sendable {
                 current = device
                 let liveBooted = device.state == "Booted" ? try !ownersMissing(record) : false
                 let bootedSwitched = liveBooted ? await branchSwitched(record) : false
+                var runs: [LiveRun] = []
                 if liveBooted, !bootedSwitched {
-                    guard bootedMergedCollectable(record, device), try await allOwnersMerged(record) else {
+                    guard let attached = try await bootedMergedRuns(record, device) else {
                         report.actions.append(action("booted-or-transitioning", "preserved")); continue
                     }
+                    runs = attached
                 }
                 if bootedSwitched {
                     guard apply else { report.actions.append(action("branch-switched", "would-stop")); continue }
@@ -636,7 +684,8 @@ public struct ArtifactCleanup: Sendable {
                     report.actions.append(action("booted-or-transitioning", "preserved")); continue
                 }
                 let switched = reason == "missing-worktree" ? false : await branchSwitched(record)
-                let usagePaths = simulatorPaths(device, record.owners, branchSwitched: switched)
+                let usagePaths = simulatorPaths(device, record.owners,
+                    includeWorktrees: !switched && reason != "merged-into-cached-origin-default")
                 // A booted device's own system processes always have its data open,
                 // so external use is judged after the targeted shutdown instead.
                 if !booted {
@@ -644,6 +693,20 @@ public struct ArtifactCleanup: Sendable {
                     if cachedUsage == nil { cachedUsage = try await externalUsage() }
                     guard cachedUsage?.contains(usagePaths, ignoring: Set(orphans)) == false else {
                         report.actions.append(action("external-use", "preserved")); continue
+                    }
+                }
+                if apply {
+                    var unstopped: LiveRun?
+                    for run in runs {
+                        guard await stopRun(run) else { unstopped = run; break }
+                        report.actions.append(.init(target: run.id, reason: reason, outcome: "stopped", name: record.name))
+                    }
+                    if let unstopped {
+                        report.actions.append(action("run-stop-unconfirmed: \(unstopped.id)", "preserved")); continue
+                    }
+                } else {
+                    for run in runs {
+                        report.actions.append(.init(target: run.id, reason: reason, outcome: "would-stop", name: record.name))
                     }
                 }
                 if apply {
