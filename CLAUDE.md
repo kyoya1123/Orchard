@@ -100,6 +100,8 @@ Fallback scanning also checks `.worktrees` and `.claude/worktrees`.
   - Resolves human-readable branch/scheme/destination names to model objects (staged fuzzy matching).
 - `Sources/OrchardCore/AppConfiguration.swift`
   - Defaults domain and keys.
+- `Sources/OrchardCore/SimSlimService.swift`
+  - Slims a run's Simulator with simslim, leaving `simslimExceptCategories` (default `store`) enabled. `data/.simslim-applied` records the applied list as `except=<sorted,ids>`; a different list re-slims on the next run, which reboots the Simulator. An empty marker is a legacy one and means `store,widgets`.
 - `Sources/OrchardCore/RunRecord.swift` / `RunStore.swift`
   - Serializable run snapshot and the on-disk store (`Application Support/Orchard/runs/`).
 - `Scripts/install.sh`
