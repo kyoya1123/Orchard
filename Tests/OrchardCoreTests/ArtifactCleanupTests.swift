@@ -293,12 +293,22 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(windows.filter { $0.hasPrefix("iPhone") }.map { $0.hasSuffix("|true") }, [false, true])
     }
 
-    func testWindowCloseFailureDoesNotPreventRemoval() async throws {
-        let f = try fixture(existing: false, closeWindow: { _, _, _, _ in throw OrchardError.message("Window close requires Accessibility permission") })
+    func testWindowCloseFailureDoesNotPreventRemovalAndIsRetriedNextPass() async throws {
+        let closed = ClosedWindows()
+        let f = try fixture(existing: false,
+                            closeWindow: { _, _, _, _ in throw OrchardError.message("Window close requires Accessibility permission") },
+                            closeDeletedWindows: { await closed.add($0) })
         let id = try await simulator(f)
         let report = await f.worker.run(apply: true, discover: false)
         XCTAssertTrue(report.actions.contains { $0.target == id && $0.outcome == "removed" })
         XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason.hasPrefix("window-left-open") })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.store.simulatorURL(id).path))
+
+        let retry = await f.worker.run(apply: true, discover: false)
+        XCTAssertTrue(retry.actions.contains { $0.target == id && $0.outcome == "forgotten" })
+        let windows = await closed.items
+        XCTAssertEqual(windows, ["feature-example"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.store.simulatorURL(id).path))
     }
 
     func deletedRecord(_ f: Fixture, name: String = "feature-example") throws -> String {
