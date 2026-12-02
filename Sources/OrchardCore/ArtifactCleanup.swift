@@ -567,8 +567,9 @@ public struct ArtifactCleanup: Sendable {
         return try record.owners.allSatisfy { try !worktreeExists($0) }
     }
 
-    private func closeWindow(of device: Device, report: inout CleanupReport) async {
-        guard let runtime = device.runtimeIdentifier else { return }
+    @discardableResult
+    private func closeWindow(of device: Device, report: inout CleanupReport) async -> Bool {
+        guard let runtime = device.runtimeIdentifier else { return false }
         func title(_ device: Device) -> String? {
             device.runtimeIdentifier.flatMap {
                 try? DeviceWindowCloser.title(name: device.name, runtime: $0, deviceType: device.deviceTypeIdentifier)
@@ -578,8 +579,10 @@ public struct ArtifactCleanup: Sendable {
             // Read fresh: a device deleted earlier in this pass no longer competes for the title.
             let unique = try await deviceList().filter { $0.name == device.name && title($0) == title(device) }.count == 1
             try await closeWindow(device.name, runtime, device.deviceTypeIdentifier, unique)
+            return true
         } catch {
             report.actions.append(.init(target: device.udid, reason: "window-left-open: \(error)", outcome: "skipped", name: device.name))
+            return false
         }
     }
 
@@ -710,7 +713,7 @@ public struct ArtifactCleanup: Sendable {
                     }
                 }
                 if apply {
-                    await closeWindow(of: device, report: &report)
+                    let windowClosed = await closeWindow(of: device, report: &report)
                     if booted {
                         shutdownRequested = true
                         _ = try await simctl(["shutdown", device.udid])
@@ -740,7 +743,8 @@ public struct ArtifactCleanup: Sendable {
                         throw OrchardError.message("Deletion is not confirmed; not retrying")
                     }
                     deletionConfirmed = true
-                    try FileManager.default.removeItem(at: store.simulatorURL(record.udid))
+                    // The kept record makes a later pass close the window as for a device deleted outside Orchard.
+                    if windowClosed { try FileManager.default.removeItem(at: store.simulatorURL(record.udid)) }
                 }
                 report.actions.append(action(reason, apply ? "removed" : "would-remove"))
             } catch {
