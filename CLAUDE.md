@@ -15,10 +15,12 @@ Builds are handled by `BuildRunService`.
 - xcslot build (`XcslotBuilder`): used instead of the plain build when an `xcslot` executable is found (`ORCHARD_XCSLOT=0` disables; an absolute path selects one; otherwise `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin`) and the project root is inside a git work tree.
   - `xcslot xcodebuild --products-to <products> <project args> -scheme <scheme> -destination <destination> build`, run from the project root through the same streaming runner, so `stop`/SIGTERM reach xcslot, which forwards them to xcodebuild.
   - `<products>` is `~/Library/Caches/Orchard/Products-v1/<key of destination id>`: xcslot copies the build's `Build/Products` there, because slot products are only valid until the slot's next build. Keyed by destination because one run per destination is enforced. Each xcslot build first removes other destinations' directories unused for seven days. Device cleanup also removes directories whose destination is neither an existing Simulator nor a live run.
-  - The `-derivedDataPath` is then xcslot's slot, not Orchard's; Orchard itself still never passes it. No `-clonedSourcePackagesDirPath` is passed for this build (the slot keeps its own warm SourcePackages); `SourcePackageCache` still wraps the build for `buildSettings`, the project lease and activity.
-  - The app is `XcodeBuildSettings.runnableApp(inProducts:)`: the `firstRunnableApp` entry with `TARGET_BUILD_DIR` re-rooted from `BUILD_DIR` into `<products>`.
+  - The `-derivedDataPath` is then xcslot's slot, not Orchard's; Orchard itself still never passes it. No `-clonedSourcePackagesDirPath` is passed for this build (the slot keeps its own warm SourcePackages), and `SourcePackageCache` is not used at all on the xcslot path: the worktree never resolves packages.
+  - Build settings come from `xcslot xcodebuild <project args> -scheme <scheme> -destination <destination> -showBuildSettings -json` (no `--products-to`), run as the tracked process so `stop` reaches it; stdout goes to a temporary file, not the log. It may land in another slot than the build; only the path relative to `BUILD_DIR` is used.
+  - The app is `XcodeBuildSettings.runnableApp(inProducts:scheme:launchTarget:)`: `TARGET_BUILD_DIR` re-rooted from `BUILD_DIR` into `<products>`. A single `.app` entry is used as is; with several, the entry whose `TARGET_NAME` is the scheme's Run target (`XcodeSchemeFile`, from the `.xcscheme` `LaunchAction`), or else the scheme name. No match is an error; the products directory is never scanned, because it keeps other configurations' leftovers.
+  - Scheme listing (`XcodeService.schemes`) also goes through the slot: `xcodebuild -list` rejects `-derivedDataPath`, so it is `xcslot run -- /bin/sh -c 'xcodebuild … -clonedSourcePackagesDirPath "${XCSLOT_DERIVED_DATA:?}/SourcePackages" -list -json'` with the project path relative to the project root (`run` does not rewrite arguments).
   - xcslot failures are never retried as a plain build; the error carries the last `xcslot:` lines from its stderr.
-- Build product lookup:
+- Build product lookup (plain build):
   - `xcodebuild ... -showBuildSettings -json`
   - `XcodeBuildSettings.firstRunnableApp` finds the first `.app` with a bundle identifier.
 - Simulator install/launch:
@@ -87,11 +89,13 @@ Fallback scanning also checks `.worktrees` and `.claude/worktrees`.
 - `Sources/OrchardCore/XcodeService.swift`
   - Schemes, destinations, build settings.
 - `Sources/OrchardCore/SourcePackageCache.swift`
-  - APFS-cloned SPM templates, per-project process locks, path rebasing, and bounded immutable snapshots. `schemes`, build and buildSettings must keep the same package arguments. The lease ends before app launch/console attachment. Cleanup also prunes templates unused for 30 days (template mtime is last use) and repository caches left empty.
+  - APFS-cloned SPM templates, per-project process locks, path rebasing, and bounded immutable snapshots. On the plain (non-xcslot) path, `schemes`, build and buildSettings must keep the same package arguments. The lease ends before app launch/console attachment. Cleanup also prunes templates unused for 30 days (template mtime is last use) and repository caches left empty.
 - `Sources/OrchardCore/BuildRunService.swift`
   - Build/install/launch/stop implementation.
 - `Sources/OrchardCore/XcslotBuilder.swift`
-  - xcslot lookup, `--products-to` directory and argv for the optional xcslot build.
+  - xcslot lookup, `--products-to` directory and argv for the optional xcslot build, build settings and scheme listing.
+- `Sources/OrchardCore/XcodeSchemeFile.swift`
+  - Reads a scheme's Run target from its `.xcscheme`, to pick the app when the build settings list several.
 - `Sources/OrchardCore/DeviceLockDetector.swift`
   - Classifies a failed `devicectl` command's output as "device is locked".
 - `Sources/OrchardCore/XcodeModels.swift`

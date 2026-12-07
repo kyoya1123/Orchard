@@ -82,8 +82,17 @@ public struct XcodeBuildSettings: Sendable {
         self.entries = entries
     }
 
+    /// The output of `xcodebuild -showBuildSettings -json`.
+    public init(json: Data) throws {
+        self.init(entries: try JSONDecoder().decode([Entry].self, from: json).map(\.buildSettings))
+    }
+
+    private struct Entry: Decodable {
+        let buildSettings: [String: String]
+    }
+
     public var firstRunnableApp: RunnableApp? {
-        runnableEntry().map { entry in
+        runnableEntries().first.map { entry in
             RunnableApp(
                 appURL: URL(fileURLWithPath: entry.targetBuildDirectory).appendingPathComponent(entry.wrapperName),
                 bundleIdentifier: entry.bundleIdentifier
@@ -91,10 +100,16 @@ public struct XcodeBuildSettings: Sendable {
         }
     }
 
-    /// The app `firstRunnableApp` chose, relocated from `BUILD_DIR` into a
-    /// copy of the build's `Build/Products` directory.
-    public func runnableApp(inProducts products: URL) -> RunnableApp? {
-        guard let entry = runnableEntry(),
+    /// The scheme's app, relocated from `BUILD_DIR` into a copy of the build's
+    /// `Build/Products` directory. With several apps, the one built by the
+    /// scheme's Run target (or else a target named like the scheme) is used, and
+    /// none is guessed when neither matches.
+    public func runnableApp(inProducts products: URL, scheme: String, launchTarget: String?) -> RunnableApp? {
+        let candidates = runnableEntries()
+        let chosen = candidates.count == 1
+            ? candidates.first
+            : candidates.first { $0.entry["TARGET_NAME"] == (launchTarget ?? scheme) }
+        guard let entry = chosen,
               let buildDirectory = entry.entry["BUILD_DIR"], !buildDirectory.isEmpty else {
             return nil
         }
@@ -111,19 +126,18 @@ public struct XcodeBuildSettings: Sendable {
         )
     }
 
-    private func runnableEntry() -> (
+    private func runnableEntries() -> [(
         entry: [String: String], targetBuildDirectory: String, wrapperName: String, bundleIdentifier: String
-    )? {
-        for entry in entries {
+    )] {
+        entries.compactMap { entry in
             guard let targetBuildDirectory = entry["TARGET_BUILD_DIR"],
                   let wrapperName = entry["WRAPPER_NAME"],
                   wrapperName.hasSuffix(".app"),
                   let bundleIdentifier = entry["PRODUCT_BUNDLE_IDENTIFIER"],
                   !bundleIdentifier.isEmpty else {
-                continue
+                return nil
             }
             return (entry, targetBuildDirectory, wrapperName, bundleIdentifier)
         }
-        return nil
     }
 }

@@ -4,12 +4,21 @@ public struct XcodeService: Sendable {
     public init() {}
 
     public func schemes(project: XcodeProject) async throws -> [String] {
-        let output = try await SourcePackageCache().withCache(project: project) { packageArguments in
-            try await ProcessRunner.run(
-                executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
-                arguments: project.xcodebuildArguments + packageArguments + ["-list", "-json"],
+        let output: String
+        if let xcslot = await XcslotBuilder.forProject(project) {
+            output = try await ProcessRunner.run(
+                executableURL: xcslot.executableURL,
+                arguments: xcslot.listArguments(project: project),
                 currentDirectoryURL: project.rootURL
             )
+        } else {
+            output = try await SourcePackageCache().withCache(project: project) { packageArguments in
+                try await ProcessRunner.run(
+                    executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
+                    arguments: project.xcodebuildArguments + packageArguments + ["-list", "-json"],
+                    currentDirectoryURL: project.rootURL
+                )
+            }
         }
 
         let data = Data(output.utf8)
@@ -70,9 +79,7 @@ public struct XcodeService: Sendable {
             currentDirectoryURL: project.rootURL
         )
 
-        let data = Data(output.utf8)
-        let decoded = try JSONDecoder().decode([BuildSettingsEntry].self, from: data)
-        return XcodeBuildSettings(entries: decoded.map(\.buildSettings))
+        return try XcodeBuildSettings(json: Data(output.utf8))
     }
 }
 
@@ -105,8 +112,4 @@ private struct XCDevice: Decodable {
             nil
         }
     }
-}
-
-private struct BuildSettingsEntry: Decodable {
-    let buildSettings: [String: String]
 }

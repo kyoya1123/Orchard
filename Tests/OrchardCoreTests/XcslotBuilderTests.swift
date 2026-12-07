@@ -96,6 +96,45 @@ final class XcslotBuilderTests: XCTestCase {
         XCTAssertFalse(arguments.contains("-clonedSourcePackagesDirPath"))
     }
 
+    func testBuildSettingsArgumentsRunInSlotWithoutProductsOrPackages() {
+        let builder = XcslotBuilder(
+            executableURL: URL(fileURLWithPath: "/bin/xcslot"),
+            productsRoot: URL(fileURLWithPath: "/tmp/products")
+        )
+        let project = XcodeProject(
+            rootURL: URL(fileURLWithPath: "/tmp/repo"),
+            fileURL: URL(fileURLWithPath: "/tmp/repo/App.xcodeproj"),
+            kind: .project
+        )
+        let destination = XcodeDestination(id: "UDID-1", name: "iPhone", runtime: "iOS 26", kind: .simulator)
+
+        XCTAssertEqual(builder.buildSettingsArguments(project: project, scheme: "App", destination: destination), [
+            "xcodebuild",
+            "-project", "/tmp/repo/App.xcodeproj",
+            "-scheme", "App",
+            "-destination", "platform=iOS Simulator,id=UDID-1",
+            "-showBuildSettings", "-json"
+        ])
+    }
+
+    func testListArgumentsUseSlotPackagesAndProjectPathRelativeToRoot() {
+        let builder = XcslotBuilder(
+            executableURL: URL(fileURLWithPath: "/bin/xcslot"),
+            productsRoot: URL(fileURLWithPath: "/tmp/products")
+        )
+        let project = XcodeProject(
+            rootURL: URL(fileURLWithPath: "/tmp/repo/ios"),
+            fileURL: URL(fileURLWithPath: "/tmp/repo/ios/App.xcworkspace"),
+            kind: .workspace
+        )
+
+        let arguments = builder.listArguments(project: project)
+
+        XCTAssertEqual(Array(arguments.prefix(4)), ["run", "--", "/bin/sh", "-c"])
+        XCTAssertTrue(arguments[4].contains(#"-clonedSourcePackagesDirPath "${XCSLOT_DERIVED_DATA:?}/SourcePackages""#))
+        XCTAssertEqual(Array(arguments.suffix(3)), ["sh", "-workspace", "App.xcworkspace"])
+    }
+
     func testPrunesOnlyStaleProductsOfOtherDestinations() throws {
         let builder = XcslotBuilder(executableURL: URL(fileURLWithPath: "/bin/xcslot"), productsRoot: directory)
         let current = XcodeDestination(id: "current", name: "a", runtime: "", kind: .simulator)
@@ -137,7 +176,7 @@ final class XcslotBuilderTests: XCTestCase {
             "PRODUCT_BUNDLE_IDENTIFIER": "example.app"
         ]])
 
-        let app = settings.runnableApp(inProducts: URL(fileURLWithPath: "/cache/products/key"))
+        let app = settings.runnableApp(inProducts: products, scheme: "App", launchTarget: nil)
 
         XCTAssertEqual(app?.appURL.path, "/cache/products/key/Debug-iphonesimulator/App.app")
         XCTAssertEqual(app?.bundleIdentifier, "example.app")
@@ -151,7 +190,7 @@ final class XcslotBuilderTests: XCTestCase {
             "PRODUCT_BUNDLE_IDENTIFIER": "example.app"
         ]])
 
-        XCTAssertNil(settings.runnableApp(inProducts: URL(fileURLWithPath: "/cache/products/key")))
+        XCTAssertNil(settings.runnableApp(inProducts: products, scheme: "App", launchTarget: nil))
     }
 
     func testMappingRequiresBuildDirectory() {
@@ -161,6 +200,94 @@ final class XcslotBuilderTests: XCTestCase {
             "PRODUCT_BUNDLE_IDENTIFIER": "example.app"
         ]])
 
-        XCTAssertNil(settings.runnableApp(inProducts: URL(fileURLWithPath: "/cache/products/key")))
+        XCTAssertNil(settings.runnableApp(inProducts: products, scheme: "App", launchTarget: nil))
+    }
+
+    private let products = URL(fileURLWithPath: "/cache/products/key")
+
+    private func appEntry(target: String, wrapper: String, bundle: String) -> [String: String] {
+        [
+            "BUILD_DIR": "/slot/DerivedData/Build/Products",
+            "TARGET_BUILD_DIR": "/slot/DerivedData/Build/Products/Debug-iphonesimulator",
+            "TARGET_NAME": target,
+            "WRAPPER_NAME": wrapper,
+            "PRODUCT_BUNDLE_IDENTIFIER": bundle
+        ]
+    }
+
+    func testSeveralAppsPickTheSchemesLaunchTarget() {
+        let settings = XcodeBuildSettings(entries: [
+            appEntry(target: "Clip", wrapper: "Clip.app", bundle: "example.app.clip"),
+            appEntry(target: "Main", wrapper: "Main.app", bundle: "example.app")
+        ])
+
+        let app = settings.runnableApp(inProducts: products, scheme: "Debug", launchTarget: "Main")
+
+        XCTAssertEqual(app?.appURL.path, "/cache/products/key/Debug-iphonesimulator/Main.app")
+        XCTAssertEqual(app?.bundleIdentifier, "example.app")
+    }
+
+    func testSeveralAppsWithoutLaunchTargetPickTargetNamedLikeScheme() {
+        let settings = XcodeBuildSettings(entries: [
+            appEntry(target: "Clip", wrapper: "Clip.app", bundle: "example.app.clip"),
+            appEntry(target: "Main", wrapper: "Main.app", bundle: "example.app")
+        ])
+
+        XCTAssertEqual(
+            settings.runnableApp(inProducts: products, scheme: "Main", launchTarget: nil)?.bundleIdentifier,
+            "example.app"
+        )
+    }
+
+    func testSeveralAppsWithNoMatchingTargetAreNotGuessed() {
+        let settings = XcodeBuildSettings(entries: [
+            appEntry(target: "Clip", wrapper: "Clip.app", bundle: "example.app.clip"),
+            appEntry(target: "Main", wrapper: "Main.app", bundle: "example.app")
+        ])
+
+        XCTAssertNil(settings.runnableApp(inProducts: products, scheme: "Debug", launchTarget: nil))
+        XCTAssertNil(settings.runnableApp(inProducts: products, scheme: "Main", launchTarget: "Other"))
+    }
+
+    func testSchemeFileGivesLaunchActionRunnableTarget() {
+        let scheme = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <Scheme>
+           <BuildAction>
+              <BuildActionEntries>
+                 <BuildActionEntry>
+                    <BuildableReference BlueprintName = "Clip" BuildableName = "Clip.app"/>
+                 </BuildActionEntry>
+              </BuildActionEntries>
+           </BuildAction>
+           <TestAction>
+              <MacroExpansion>
+                 <BuildableReference BlueprintName = "Clip" BuildableName = "Clip.app"/>
+              </MacroExpansion>
+           </TestAction>
+           <LaunchAction>
+              <BuildableProductRunnable runnableDebuggingMode = "0">
+                 <BuildableReference BlueprintName = "Main" BuildableName = "Main.app"/>
+              </BuildableProductRunnable>
+           </LaunchAction>
+        </Scheme>
+        """
+
+        XCTAssertEqual(XcodeSchemeFile.launchTarget(in: Data(scheme.utf8)), "Main")
+    }
+
+    func testSchemeFileIsFoundInSharedData() throws {
+        let projectURL = directory.appendingPathComponent("App.xcodeproj")
+        let schemes = projectURL.appendingPathComponent("xcshareddata/xcschemes")
+        try FileManager.default.createDirectory(at: schemes, withIntermediateDirectories: true)
+        try Data("""
+        <Scheme><LaunchAction><BuildableProductRunnable>\
+        <BuildableReference BlueprintName = "Main"/>\
+        </BuildableProductRunnable></LaunchAction></Scheme>
+        """.utf8).write(to: schemes.appendingPathComponent("Debug.xcscheme"))
+        let project = XcodeProject(rootURL: directory, fileURL: projectURL, kind: .project)
+
+        XCTAssertEqual(XcodeSchemeFile.launchTarget(project: project, scheme: "Debug"), "Main")
+        XCTAssertNil(XcodeSchemeFile.launchTarget(project: project, scheme: "Missing"))
     }
 }
