@@ -89,7 +89,7 @@ struct AVDCleanup: Sendable {
               base.hasPrefix("refs/remotes/origin/"), branch != base.dropFirst("refs/remotes/origin/".count),
               let head = try? await git(marker.worktreePath, ["rev-parse", "HEAD"]), !head.isEmpty,
               (try? await git(marker.worktreePath, ["merge-base", head, base])) == head,
-              // Last: at background QoS a full status of a large worktree takes seconds.
+              // Last: a full status of a large worktree is the slowest query.
               (try? await git(marker.worktreePath, ["status", "--porcelain", "--untracked-files=all",
                   "--ignore-submodules=none"]))?.isEmpty == true else { return false }
         guard ownCommits else { return true }
