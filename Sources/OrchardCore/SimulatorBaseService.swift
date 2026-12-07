@@ -402,12 +402,12 @@ enum SimulatorProcess {
     }
 
     static func execute(executable: String, arguments: [String], timeout: TimeInterval,
-                        background: Bool = false, processQualityOfService: QualityOfService? = nil,
+                        processQualityOfService: QualityOfService? = nil,
                         terminationGrace: Duration = .seconds(2)) async throws -> String {
         let control = SimulatorProcessControl()
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: background ? .background : .userInitiated).async {
+                DispatchQueue.global(qos: .userInitiated).async {
                     do {
                         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("OrchardSimctl-\(UUID().uuidString)")
                         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -422,7 +422,7 @@ enum SimulatorProcess {
                         let process = Process()
                         process.executableURL = URL(fileURLWithPath: executable)
                         process.arguments = arguments
-                        process.qualityOfService = processQualityOfService ?? (background ? .background : .userInitiated)
+                        process.qualityOfService = processQualityOfService ?? .userInitiated
                         process.standardOutput = out
                         process.standardError = err
                         process.standardInput = FileHandle.nullDevice

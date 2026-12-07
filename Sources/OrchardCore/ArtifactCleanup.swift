@@ -92,11 +92,12 @@ public struct ArtifactCleanup: Sendable {
          activeRuns: @escaping @Sendable () -> [LiveRun] = { ArtifactCleanup.liveRuns() },
          stopRun: @escaping @Sendable (LiveRun) async -> Bool = { await ArtifactCleanup.stop($0) },
          command: @escaping Command = { executable, arguments in
-             // CoreSimulator, ADB and avdmanager IPC can stall indefinitely at
-             // background QoS. The collector stays low priority; these clients do not.
-             let ipc = executable == "/usr/bin/xcrun" || executable.hasSuffix("/adb") || executable == "/bin/sh"
-             return try await SimulatorProcess.execute(executable: executable, arguments: arguments, timeout: 60,
-                 background: !ipc, processQualityOfService: ipc ? .utility : nil)
+             // Every command is a short query cleanup waits on while holding its locks.
+             // At background QoS under load, CoreSimulator, ADB and avdmanager IPC
+             // stalled indefinitely, and git, ps and lsof calls that take 10-300 ms at
+             // utility took 3-48 s. The collector's own deletions stay low priority.
+             try await SimulatorProcess.execute(executable: executable, arguments: arguments, timeout: 60,
+                 processQualityOfService: .utility)
          }) {
         self.store = store
         self.derivedData = derivedData
@@ -150,7 +151,7 @@ public struct ArtifactCleanup: Sendable {
                 try await cleanProducts(apply: apply, report: &report)
             }
             if [.all, .devices, .emulators].contains(scope) {
-                await AVDCleanup(toolchain: toolchain, command: command)
+                await AVDCleanup(toolchain: toolchain, command: command, now: now)
                     .run(apply: apply, excluded: { excluded(path: $0, settings: settings) }, report: &report)
             }
             if scope == .all || scope == .sourcePackages {
@@ -446,12 +447,12 @@ public struct ArtifactCleanup: Sendable {
         let base = try await git(owner.repositoryPath, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
         guard branch.hasPrefix("refs/heads/"), base.hasPrefix("refs/remotes/origin/"),
               SimulatorBaseService.simulatorName(forBranch: String(branch.dropFirst("refs/heads/".count))) == simulatorName,
-              branch != "refs/heads/" + base.dropFirst("refs/remotes/origin/".count),
-              try await git(owner.worktreePath, ["status", "--porcelain", "--untracked-files=all",
-                  "--ignore-submodules=none"]).isEmpty else { return false }
+              branch != "refs/heads/" + base.dropFirst("refs/remotes/origin/".count) else { return false }
         let head = try await git(owner.worktreePath, ["rev-parse", "HEAD"])
-        guard !head.isEmpty else { return false }
-        return try await git(owner.repositoryPath, ["merge-base", head, base]) == head
+        guard !head.isEmpty, try await git(owner.repositoryPath, ["merge-base", head, base]) == head else { return false }
+        // Last: a full status of a large worktree is the slowest query.
+        return try await git(owner.worktreePath, ["status", "--porcelain", "--untracked-files=all",
+            "--ignore-submodules=none"]).isEmpty
     }
 
     /// A worktree just created from the default branch is merged too. Only a HEAD
