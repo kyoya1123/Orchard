@@ -43,8 +43,10 @@ struct AVDOwnerMarker: Codable, Equatable, Sendable {
     var lastUsedAt: Double? = nil
 }
 
-/// Stops and removes marked AVDs whose owner worktree no longer exists, was
-/// reused for another branch, or was left on a detached HEAD.
+/// Stops and removes marked AVDs on the same terms as branch Simulators: the
+/// owner worktree no longer exists, was reused for another branch or left on a
+/// detached HEAD, its branch was merged into the cached origin default branch,
+/// or a shut-down AVD has not been used for a day.
 struct AVDCleanup: Sendable {
     typealias Command = ArtifactCleanup.Command
     let toolchain: AndroidToolchain
@@ -52,15 +54,77 @@ struct AVDCleanup: Sendable {
     let isMissing: @Sendable (String) throws -> Bool
     let shutdownTimeout: Duration
     let shutdownPollInterval: Duration
+    let now: @Sendable () -> Date
 
     init(toolchain: AndroidToolchain, command: @escaping Command,
          isMissing: @escaping @Sendable (String) throws -> Bool = MissingWorktree.check,
-         shutdownTimeout: Duration = .seconds(10), shutdownPollInterval: Duration = .milliseconds(250)) {
+         shutdownTimeout: Duration = .seconds(10), shutdownPollInterval: Duration = .milliseconds(250),
+         now: @escaping @Sendable () -> Date = { Date() }) {
         self.toolchain = toolchain
         self.command = command
         self.isMissing = isMissing
         self.shutdownTimeout = shutdownTimeout
         self.shutdownPollInterval = shutdownPollInterval
+        self.now = now
+    }
+
+    func git(_ path: String, _ arguments: [String]) async throws -> String {
+        try await command("/usr/bin/git", ["--no-optional-locks", "-C", path, "-c", "core.fsmonitor=false"] + arguments)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Like `ArtifactCleanup.mergedOwner`, but the marker has no repository path:
+    /// the worktree must be a linked worktree root on the marked branch, clean,
+    /// and its HEAD an ancestor of the cached `origin/HEAD`. With `ownCommits`,
+    /// HEAD must also have reached the base off its first-parent line, so a
+    /// fresh worktree with no commits of its own does not count. Git errors
+    /// never establish a merge.
+    func merged(_ marker: AVDOwnerMarker, ownCommits: Bool) async -> Bool {
+        guard let branch = marker.branch, !branch.isEmpty,
+              let paths = try? await git(marker.worktreePath, ["rev-parse", "--path-format=absolute", "--show-toplevel",
+                  "--git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD"]).split(whereSeparator: \.isNewline),
+              paths.count == 4, paths[0] == marker.worktreePath, paths[1] != paths[2],
+              paths[3] == "refs/heads/" + branch,
+              let base = try? await git(marker.worktreePath, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]),
+              base.hasPrefix("refs/remotes/origin/"), branch != base.dropFirst("refs/remotes/origin/".count),
+              let head = try? await git(marker.worktreePath, ["rev-parse", "HEAD"]), !head.isEmpty,
+              (try? await git(marker.worktreePath, ["merge-base", head, base])) == head,
+              // Last: at background QoS a full status of a large worktree takes seconds.
+              (try? await git(marker.worktreePath, ["status", "--porcelain", "--untracked-files=all",
+                  "--ignore-submodules=none"]))?.isEmpty == true else { return false }
+        guard ownCommits else { return true }
+        guard let chain = try? await git(marker.worktreePath, ["rev-list", "--first-parent", "--parents", "\(head)..\(base)"]),
+              let oldest = chain.split(separator: "\n").last?.split(separator: " "), oldest.count >= 2 else { return false }
+        return oldest[1] != head
+    }
+
+    /// The marker is only rewritten when a tool starts using the AVD; the
+    /// emulator keeps writing its disk images until it shuts down.
+    func lastUse(_ candidate: Candidate) -> Double? {
+        guard let marked = candidate.marker.lastUsedAt else { return nil }
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: toolchain.directory(candidate.name), includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        return entries.compactMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?
+            .timeIntervalSince1970 }.reduce(marked, max)
+    }
+
+    /// A booted AVD is collected only for a missing worktree, a switched branch,
+    /// or a merge of the branch's own commits with no use for an hour: Orchard
+    /// has no record of what is attached to an emulator.
+    func reason(_ candidate: Candidate, booted: Bool) async throws -> String? {
+        if try isMissing(candidate.marker.worktreePath) { return "missing-worktree" }
+        if await branchSwitched(candidate.marker) { return "branch-switched" }
+        let lastUse = lastUse(candidate)
+        let current = now().timeIntervalSince1970
+        if booted {
+            guard let lastUse, lastUse < current - ArtifactCleanup.bootedMergedGrace,
+                  await merged(candidate.marker, ownCommits: true) else { return nil }
+            return "merged-into-cached-origin-default"
+        }
+        if await merged(candidate.marker, ownCommits: false) { return "merged-into-cached-origin-default" }
+        if let lastUse, lastUse < current - ArtifactCleanup.simulatorRetention { return "unused-over-1-day" }
+        return nil
     }
 
     /// Per-worktree Git state of operations that detach HEAD while the branch is
@@ -175,10 +239,8 @@ struct AVDCleanup: Sendable {
             }
             do {
                 guard !excluded(worktree) else { continue }
-                let missing = try isMissing(worktree)
-                let switched = missing ? false : await branchSwitched(candidate.marker)
-                guard missing || switched else { continue }
-                let reason = missing ? "missing-worktree" : "branch-switched"
+                // Booted rules are a subset of these, so ADB is only asked about eligible AVDs.
+                guard try await self.reason(candidate, booted: false) != nil else { continue }
                 guard FileManager.default.isExecutableFile(atPath: toolchain.avdmanager),
                       FileManager.default.isExecutableFile(atPath: toolchain.adb) else {
                     throw OrchardError.message("Android tooling unavailable")
@@ -186,7 +248,9 @@ struct AVDCleanup: Sendable {
                 if running == nil { running = try await runningAVDs() }
                 let serials = (running ?? [:]).filter { $0.value == name }.map(\.key)
                 guard serials.count <= 1 else { throw OrchardError.message("Multiple running instances of AVD") }
-                let state = serials.isEmpty ? "Shutdown" : "Booted"
+                let booted = !serials.isEmpty
+                let state = booted ? "Booted" : "Shutdown"
+                guard let reason = try await self.reason(candidate, booted: booted) else { continue }
                 if !apply {
                     report.actions.append(action(reason, "would-remove", state: state)); continue
                 }
@@ -197,8 +261,8 @@ struct AVDCleanup: Sendable {
                     outcome = "stopped-preserved"
                 }
                 running = nil
-                let stillEligible = missing ? try isMissing(worktree) : await branchSwitched(candidate.marker)
-                guard stillEligible, try marked().contains(where: { $0.name == name && $0.marker == candidate.marker }),
+                // Rechecked as shut down: stopping the emulator rewrites its disk images.
+                guard try await self.reason(candidate, booted: false) == reason, try marked().contains(where: { $0.name == name && $0.marker == candidate.marker }),
                       try await !runningAVDs().values.contains(name) else {
                     throw OrchardError.message("Emulator still running or AVD/worktree changed")
                 }

@@ -143,6 +143,79 @@ final class AVDCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(commands.isEmpty)
     }
 
+    func repository(_ f: Fixture, _ name: String, branch: String, _ repository: AndroidFake.Repository) async throws -> URL {
+        let path = try worktree(f, name)
+        await f.fake.setHead(path.path, "refs/heads/" + branch)
+        await f.fake.setRepository(path.path, repository)
+        return path
+    }
+
+    func testShutDownAVDOfMergedCleanWorktreeIsRemoved() async throws {
+        let f = try fixture()
+        let merged = try await repository(f, "merged", branch: "feature/merged", .init())
+        try await f.fake.createAVD("merged", owner: merged.path, branch: "feature/merged", lastUsedAt: Date())
+        let dirty = try await repository(f, "dirty", branch: "feature/dirty", .init(dirty: true))
+        try await f.fake.createAVD("dirty", owner: dirty.path, branch: "feature/dirty", lastUsedAt: Date())
+        let open = try await repository(f, "open", branch: "feature/open", .init(merged: false))
+        try await f.fake.createAVD("open", owner: open.path, branch: "feature/open", lastUsedAt: Date())
+        let main = try await repository(f, "main", branch: "main", .init())
+        try await f.fake.createAVD("main", owner: main.path, branch: "main", lastUsedAt: Date())
+        let checkout = try await repository(f, "checkout", branch: "feature/checkout", .init(linked: false))
+        try await f.fake.createAVD("checkout", owner: checkout.path, branch: "feature/checkout", lastUsedAt: Date())
+
+        let report = await run(f, apply: true)
+        XCTAssertNil(report.error)
+        XCTAssertEqual(report.actions.map(\.name), ["merged"])
+        XCTAssertEqual(report.actions.first?.reason, "merged-into-cached-origin-default")
+        XCTAssertEqual(report.actions.first?.outcome, "removed")
+        for name in ["dirty", "open", "main", "checkout"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: f.toolchain.ini(name).path), name)
+        }
+    }
+
+    func testBootedMergedAVDNeedsOwnCommitsAndAnHourWithoutUse() async throws {
+        let f = try fixture()
+        let old = Date().addingTimeInterval(-2 * 3600)
+        let done = try await repository(f, "done", branch: "feature/done", .init())
+        try await f.fake.createAVD("done", owner: done.path, branch: "feature/done", lastUsedAt: old)
+        await f.fake.boot("done", serial: "emulator-5554")
+        let fresh = try await repository(f, "fresh", branch: "feature/fresh", .init(ownCommits: false))
+        try await f.fake.createAVD("fresh", owner: fresh.path, branch: "feature/fresh", lastUsedAt: old)
+        await f.fake.boot("fresh", serial: "emulator-5556")
+        let recent = try await repository(f, "recent", branch: "feature/recent", .init())
+        try await f.fake.createAVD("recent", owner: recent.path, branch: "feature/recent", lastUsedAt: Date())
+        await f.fake.boot("recent", serial: "emulator-5558")
+
+        let report = await run(f, apply: true)
+        XCTAssertNil(report.error)
+        XCTAssertEqual(report.actions.map(\.name), ["done"])
+        XCTAssertEqual(report.actions.first?.outcome, "removed")
+        let running = await f.fake.running
+        XCTAssertEqual(Set(running.values), ["fresh", "recent"])
+    }
+
+    func testShutDownAVDUnusedForADayIsRemovedOnlyWithAKnownLastUse() async throws {
+        let f = try fixture()
+        let old = Date().addingTimeInterval(-2 * 86400)
+        for name in ["stale", "unknown", "booted"] {
+            let owner = try await repository(f, name, branch: "feature/" + name, .init(merged: false))
+            try await f.fake.createAVD(name, owner: owner.path, branch: "feature/" + name, lastUsedAt: name == "unknown" ? nil : old)
+        }
+        await f.fake.boot("booted", serial: "emulator-5554")
+        let written = try await repository(f, "written", branch: "feature/written", .init(merged: false))
+        try await f.fake.createAVD("written", owner: written.path, branch: "feature/written", lastUsedAt: old)
+        FileManager.default.createFile(atPath: f.toolchain.directory("written").appendingPathComponent("userdata-qemu.img.qcow2").path,
+                                       contents: Data())
+
+        let report = await run(f, apply: true)
+        XCTAssertNil(report.error)
+        XCTAssertEqual(report.actions.map(\.name), ["stale"])
+        XCTAssertEqual(report.actions.first?.reason, "unused-over-1-day")
+        for name in ["unknown", "booted", "written"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: f.toolchain.ini(name).path), name)
+        }
+    }
+
     func testSymlinkedMarkerAndUncertainWorktreeArePreserved() async throws {
         let f = try fixture()
         try await f.fake.createAVD("linked", owner: nil)
@@ -165,19 +238,45 @@ actor AndroidFake {
     var running: [String: String] = [:]
     var heads: [String: String] = [:]
     var reclaims: [String: (owner: String, branch: String)] = [:]
+    struct Repository { var linked = true; var dirty = false; var merged = true; var ownCommits = true }
+    var repositories: [String: Repository] = [:]
     init(toolchain: AndroidToolchain) { self.toolchain = toolchain }
+
+    func setRepository(_ worktree: String, _ repository: Repository) { repositories[worktree] = repository }
 
     func reclaimOnKill(_ name: String, owner: String, branch: String) { reclaims[name] = (owner, branch) }
 
     func boot(_ name: String, serial: String) { running[serial] = name }
     func setHead(_ worktree: String, _ ref: String) { heads[worktree] = ref }
 
-    func createAVD(_ name: String, owner: String?, branch: String? = nil) throws {
+    func createAVD(_ name: String, owner: String?, branch: String? = nil, lastUsedAt: Date? = nil) throws {
         try FileManager.default.createDirectory(at: toolchain.directory(name), withIntermediateDirectories: true)
         try Data("path=\(toolchain.directory(name).path)\n".utf8).write(to: toolchain.ini(name))
         if let owner {
-            try JSONEncoder().encode(AVDOwnerMarker(worktreePath: owner, branch: branch))
-                .write(to: toolchain.directory(name).appendingPathComponent(AVDOwnerMarker.fileName))
+            let marker = toolchain.directory(name).appendingPathComponent(AVDOwnerMarker.fileName)
+            try JSONEncoder().encode(AVDOwnerMarker(worktreePath: owner, branch: branch,
+                                                    lastUsedAt: lastUsedAt?.timeIntervalSince1970)).write(to: marker)
+            if let lastUsedAt {
+                for url in [toolchain.directory(name), marker] {
+                    try FileManager.default.setAttributes([.modificationDate: lastUsedAt], ofItemAtPath: url.path)
+                }
+            }
+        }
+    }
+
+    func repositoryOutput(_ path: String, _ arguments: [String]) -> String? {
+        guard let repository = repositories[path], let head = heads[path] else { return nil }
+        switch Array(arguments.drop { $0 != "rev-parse" && $0 != "symbolic-ref" && $0 != "status" && $0 != "merge-base" && $0 != "rev-list" }) {
+        case ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD"]:
+            let common = "/repo/.git"
+            return [path, repository.linked ? common + "/worktrees/x" : common, common, head].joined(separator: "\n")
+        case ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]: return "refs/remotes/origin/main"
+        case ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]: return repository.dirty ? " M file" : ""
+        case ["rev-parse", "HEAD"]: return "head"
+        case ["merge-base", "head", "refs/remotes/origin/main"]: return repository.merged ? "head" : "other"
+        case ["rev-list", "--first-parent", "--parents", "head..refs/remotes/origin/main"]:
+            return repository.ownCommits ? "merge previous head" : "next head"
+        default: return nil
         }
     }
 
@@ -188,6 +287,7 @@ actor AndroidFake {
             if arguments.suffix(4) == ["--show-toplevel", "--absolute-git-dir", "--symbolic-full-name", "HEAD"] {
                 return [path, path + "/.git", head.isEmpty ? "HEAD" : head].joined(separator: "\n")
             }
+            if let output = repositoryOutput(path, arguments) { return output }
         }
         if tool == toolchain.adb {
             if arguments == ["devices"] {
