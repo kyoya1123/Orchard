@@ -58,7 +58,8 @@ struct AVDCleanup: Sendable {
 
     init(toolchain: AndroidToolchain, command: @escaping Command,
          isMissing: @escaping @Sendable (String) throws -> Bool = MissingWorktree.check,
-         shutdownTimeout: Duration = .seconds(10), shutdownPollInterval: Duration = .milliseconds(250),
+         // An emulator saves its quickboot snapshot on `emu kill`; that alone took 12 s under load.
+         shutdownTimeout: Duration = .seconds(60), shutdownPollInterval: Duration = .milliseconds(250),
          now: @escaping @Sendable () -> Date = { Date() }) {
         self.toolchain = toolchain
         self.command = command
