@@ -122,7 +122,11 @@ struct AVDCleanup: Sendable {
                   await merged(candidate.marker, ownCommits: true) else { return nil }
             return "merged-into-cached-origin-default"
         }
-        if await merged(candidate.marker, ownCommits: false) { return "merged-into-cached-origin-default" }
+        // A tool marks the AVD before launching it, so a fresh worktree's AVD is
+        // Shutdown and merged until the emulator appears. The marker value, not
+        // disk writes, is used so stopping an emulator does not reset it.
+        let justMarked = candidate.marker.lastUsedAt.map { $0 >= current - ArtifactCleanup.bootedMergedGrace } ?? false
+        if !justMarked, await merged(candidate.marker, ownCommits: false) { return "merged-into-cached-origin-default" }
         if let lastUse, lastUse < current - ArtifactCleanup.simulatorRetention { return "unused-over-1-day" }
         return nil
     }

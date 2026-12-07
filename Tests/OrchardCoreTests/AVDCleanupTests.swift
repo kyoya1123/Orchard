@@ -152,23 +152,26 @@ final class AVDCleanupTests: XCTestCase, @unchecked Sendable {
 
     func testShutDownAVDOfMergedCleanWorktreeIsRemoved() async throws {
         let f = try fixture()
+        let earlier = Date().addingTimeInterval(-2 * 3600)
         let merged = try await repository(f, "merged", branch: "feature/merged", .init())
-        try await f.fake.createAVD("merged", owner: merged.path, branch: "feature/merged", lastUsedAt: Date())
+        try await f.fake.createAVD("merged", owner: merged.path, branch: "feature/merged", lastUsedAt: earlier)
         let dirty = try await repository(f, "dirty", branch: "feature/dirty", .init(dirty: true))
-        try await f.fake.createAVD("dirty", owner: dirty.path, branch: "feature/dirty", lastUsedAt: Date())
+        try await f.fake.createAVD("dirty", owner: dirty.path, branch: "feature/dirty", lastUsedAt: earlier)
         let open = try await repository(f, "open", branch: "feature/open", .init(merged: false))
-        try await f.fake.createAVD("open", owner: open.path, branch: "feature/open", lastUsedAt: Date())
+        try await f.fake.createAVD("open", owner: open.path, branch: "feature/open", lastUsedAt: earlier)
         let main = try await repository(f, "main", branch: "main", .init())
-        try await f.fake.createAVD("main", owner: main.path, branch: "main", lastUsedAt: Date())
+        try await f.fake.createAVD("main", owner: main.path, branch: "main", lastUsedAt: earlier)
         let checkout = try await repository(f, "checkout", branch: "feature/checkout", .init(linked: false))
-        try await f.fake.createAVD("checkout", owner: checkout.path, branch: "feature/checkout", lastUsedAt: Date())
+        try await f.fake.createAVD("checkout", owner: checkout.path, branch: "feature/checkout", lastUsedAt: earlier)
+        let launching = try await repository(f, "launching", branch: "feature/launching", .init(ownCommits: false))
+        try await f.fake.createAVD("launching", owner: launching.path, branch: "feature/launching", lastUsedAt: Date())
 
         let report = await run(f, apply: true)
         XCTAssertNil(report.error)
         XCTAssertEqual(report.actions.map(\.name), ["merged"])
         XCTAssertEqual(report.actions.first?.reason, "merged-into-cached-origin-default")
         XCTAssertEqual(report.actions.first?.outcome, "removed")
-        for name in ["dirty", "open", "main", "checkout"] {
+        for name in ["dirty", "open", "main", "checkout", "launching"] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: f.toolchain.ini(name).path), name)
         }
     }
