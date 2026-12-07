@@ -58,63 +58,17 @@ public final class BuildRunService: @unchecked Sendable {
             ? SimSlimService.slimTaskIfNeeded(udid: destination.id, log: commandLog)
             : nil
 
-        progress("Preparing Swift packages")
-        let xcslot = await Self.xcslotBuilder(for: project)
-        let app = try await SourcePackageCache().withCache(
-            project: project,
-            checkCancellation: { try self.throwIfStopped() },
-            log: commandLog
-        ) { packageArguments -> RunnableApp in
-            try self.throwIfStopped()
-            progress("Building")
-            if let xcslot {
-                xcslot.pruneStaleProducts(keeping: destination)
-                let arguments = xcslot.arguments(project: project, scheme: scheme, destination: destination)
-                commandLog("$ xcslot \(arguments.joined(separator: " "))\n")
-                do {
-                    try await self.runStreamingCapturingFailure(
-                        executableURL: xcslot.executableURL,
-                        arguments: arguments,
-                        currentDirectoryURL: project.rootURL,
-                        log: commandLog
-                    )
-                } catch let failure as CommandFailure {
-                    throw failure.orchardError(prefix: "xcslot:")
-                }
-                try self.throwIfStopped()
-                progress("Resolving build product")
-                let settings = try await XcodeService().buildSettings(
-                    project: project, scheme: scheme, destination: destination,
-                    packageArguments: packageArguments
-                )
-                guard let app = settings.runnableApp(inProducts: xcslot.productsDirectory(for: destination)) else {
-                    throw Self.missingAppError
-                }
-                return app
-            }
-
-            let buildArguments = project.xcodebuildArguments + packageArguments + [
-                "-scheme", scheme,
-                "-destination", destination.xcodebuildDestination,
-                "build"
-            ]
-            commandLog("$ xcodebuild \(buildArguments.joined(separator: " "))\n")
-            try await self.runStreaming(
-                executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
-                arguments: buildArguments,
-                currentDirectoryURL: project.rootURL,
-                log: commandLog
+        let app: RunnableApp
+        if let xcslot = await XcslotBuilder.forProject(project) {
+            app = try await buildWithXcslot(
+                xcslot, project: project, scheme: scheme, destination: destination,
+                progress: progress, commandLog: commandLog
             )
-            try self.throwIfStopped()
-            progress("Resolving build product")
-            let settings = try await XcodeService().buildSettings(
+        } else {
+            app = try await buildWithPackageCache(
                 project: project, scheme: scheme, destination: destination,
-                packageArguments: packageArguments
+                progress: progress, commandLog: commandLog
             )
-            guard let app = settings.firstRunnableApp else {
-                throw Self.missingAppError
-            }
-            return app
         }
         try throwIfStopped()
 
@@ -145,17 +99,109 @@ public final class BuildRunService: @unchecked Sendable {
         }
     }
 
+    /// Resolves packages in the slot only: neither the build nor its settings
+    /// touch the worktree's packages, so `SourcePackageCache` is not involved.
+    private func buildWithXcslot(
+        _ xcslot: XcslotBuilder,
+        project: XcodeProject,
+        scheme: String,
+        destination: XcodeDestination,
+        progress: @Sendable @escaping (String) -> Void,
+        commandLog: @Sendable @escaping (String) -> Void
+    ) async throws -> RunnableApp {
+        try throwIfStopped()
+        progress("Building")
+        xcslot.pruneStaleProducts(keeping: destination)
+        let arguments = xcslot.arguments(project: project, scheme: scheme, destination: destination)
+        commandLog("$ xcslot \(arguments.joined(separator: " "))\n")
+        do {
+            try await runStreamingCapturingFailure(
+                executableURL: xcslot.executableURL,
+                arguments: arguments,
+                currentDirectoryURL: project.rootURL,
+                log: commandLog
+            )
+        } catch let failure as CommandFailure {
+            throw failure.orchardError(prefix: "xcslot:")
+        }
+        try throwIfStopped()
+
+        progress("Resolving build product")
+        let settingsArguments = xcslot.buildSettingsArguments(project: project, scheme: scheme, destination: destination)
+        commandLog("$ xcslot \(settingsArguments.joined(separator: " "))\n")
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OrchardBuildSettings-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: outputURL) }
+        do {
+            try await runStreamingCapturingFailure(
+                executableURL: xcslot.executableURL,
+                arguments: settingsArguments,
+                currentDirectoryURL: project.rootURL,
+                log: commandLog,
+                standardOutputURL: outputURL
+            )
+        } catch let failure as CommandFailure {
+            throw failure.orchardError(prefix: "xcslot:")
+        }
+        try throwIfStopped()
+
+        let settings = try XcodeBuildSettings(json: Data(contentsOf: outputURL))
+        guard let app = settings.runnableApp(
+            inProducts: xcslot.productsDirectory(for: destination),
+            scheme: scheme,
+            launchTarget: XcodeSchemeFile.launchTarget(project: project, scheme: scheme)
+        ) else {
+            throw Self.missingAppError
+        }
+        guard FileManager.default.fileExists(atPath: app.appURL.path) else {
+            throw OrchardError.message("ビルド成果物 \(app.appURL.path) が見つかりませんでした。")
+        }
+        return app
+    }
+
+    private func buildWithPackageCache(
+        project: XcodeProject,
+        scheme: String,
+        destination: XcodeDestination,
+        progress: @Sendable @escaping (String) -> Void,
+        commandLog: @Sendable @escaping (String) -> Void
+    ) async throws -> RunnableApp {
+        progress("Preparing Swift packages")
+        return try await SourcePackageCache().withCache(
+            project: project,
+            checkCancellation: { try self.throwIfStopped() },
+            log: commandLog
+        ) { packageArguments -> RunnableApp in
+            try self.throwIfStopped()
+            progress("Building")
+            let buildArguments = project.xcodebuildArguments + packageArguments + [
+                "-scheme", scheme,
+                "-destination", destination.xcodebuildDestination,
+                "build"
+            ]
+            commandLog("$ xcodebuild \(buildArguments.joined(separator: " "))\n")
+            try await self.runStreaming(
+                executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
+                arguments: buildArguments,
+                currentDirectoryURL: project.rootURL,
+                log: commandLog
+            )
+            try self.throwIfStopped()
+            progress("Resolving build product")
+            let settings = try await XcodeService().buildSettings(
+                project: project, scheme: scheme, destination: destination,
+                packageArguments: packageArguments
+            )
+            guard let app = settings.firstRunnableApp else {
+                throw Self.missingAppError
+            }
+            return app
+        }
+    }
+
     private static let missingAppError = OrchardError.message(
         "ビルド成果物の .app と bundle identifier を特定できませんでした。"
     )
-
-    private static func xcslotBuilder(for project: XcodeProject) async -> XcslotBuilder? {
-        guard let executableURL = XcslotBuilder.locate(),
-              await XcslotBuilder.isInsideGitWorkTree(project.rootURL) else {
-            return nil
-        }
-        return XcslotBuilder(executableURL: executableURL, productsRoot: XcslotBuilder.defaultProductsRoot)
-    }
 
     /// Xcode 27 replaced Simulator.app with Device Hub, which opens a window
     /// only for the device named in its URL. Older Xcodes still ship
@@ -525,9 +571,18 @@ public final class BuildRunService: @unchecked Sendable {
         arguments: [String],
         currentDirectoryURL: URL?,
         log: @Sendable @escaping (String) -> Void,
-        onStandardOutput: (@Sendable () -> Void)? = nil
+        onStandardOutput: (@Sendable () -> Void)? = nil,
+        standardOutputURL: URL? = nil
     ) async throws {
         let outputTail = OutputTail()
+        let outputFile: FileHandle?
+        if let standardOutputURL {
+            FileManager.default.createFile(atPath: standardOutputURL.path, contents: nil)
+            outputFile = try FileHandle(forWritingTo: standardOutputURL)
+        } else {
+            outputFile = nil
+        }
+        defer { try? outputFile?.close() }
 
         try await withCheckedThrowingContinuation { continuation in
             let process = Process()
@@ -541,16 +596,18 @@ public final class BuildRunService: @unchecked Sendable {
 
             let outputPipe = Pipe()
             let errorPipe = Pipe()
-            process.standardOutput = outputPipe
+            process.standardOutput = outputFile ?? outputPipe
             process.standardError = errorPipe
 
-            outputPipe.fileHandleForReading.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
-                let normalized = text.strippingCarriageReturns()
-                outputTail.append(normalized)
-                onStandardOutput?()
-                log(normalized)
+            if outputFile == nil {
+                outputPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+                    let normalized = text.strippingCarriageReturns()
+                    outputTail.append(normalized)
+                    onStandardOutput?()
+                    log(normalized)
+                }
             }
             errorPipe.fileHandleForReading.readabilityHandler = { handle in
                 let data = handle.availableData

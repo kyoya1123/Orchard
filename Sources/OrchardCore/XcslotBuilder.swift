@@ -70,6 +70,48 @@ struct XcslotBuilder: Sendable {
             + ["-scheme", scheme, "-destination", destination.xcodebuildDestination, "build"]
     }
 
+    /// The worktree itself never gets the packages resolved, so the settings come
+    /// from a slot too. It may be a different slot than the build's: only the
+    /// product path relative to `BUILD_DIR` is used.
+    func buildSettingsArguments(
+        project: XcodeProject,
+        scheme: String,
+        destination: XcodeDestination
+    ) -> [String] {
+        ["xcodebuild"]
+            + project.xcodebuildArguments
+            + ["-scheme", scheme, "-destination", destination.xcodebuildDestination, "-showBuildSettings", "-json"]
+    }
+
+    /// `-list` refuses the `-derivedDataPath` that `xcslot xcodebuild` adds, so it
+    /// goes through `xcslot run` with the slot's own SourcePackages. `run` does
+    /// not rewrite arguments and works in the slot's copy of the project root.
+    func listArguments(project: XcodeProject) -> [String] {
+        [
+            "run", "--", "/bin/sh", "-c",
+            #"exec /usr/bin/xcodebuild "$@" -clonedSourcePackagesDirPath "${XCSLOT_DERIVED_DATA:?}/SourcePackages" -list -json"#,
+            "sh", project.kind == .workspace ? "-workspace" : "-project",
+            Self.relativePath(of: project.fileURL, from: project.rootURL)
+        ]
+    }
+
+    static func relativePath(of file: URL, from root: URL) -> String {
+        let fileComponents = file.standardizedFileURL.pathComponents
+        let rootComponents = root.standardizedFileURL.pathComponents
+        guard fileComponents.count > rootComponents.count,
+              Array(fileComponents.prefix(rootComponents.count)) == rootComponents else {
+            return file.path
+        }
+        return fileComponents.dropFirst(rootComponents.count).joined(separator: "/")
+    }
+
+    static func forProject(_ project: XcodeProject) async -> XcslotBuilder? {
+        guard let executableURL = locate(), await isInsideGitWorkTree(project.rootURL) else {
+            return nil
+        }
+        return XcslotBuilder(executableURL: executableURL, productsRoot: defaultProductsRoot)
+    }
+
     static func isInsideGitWorkTree(_ directory: URL) async -> Bool {
         let output = try? await ProcessRunner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/git"),

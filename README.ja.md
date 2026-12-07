@@ -49,7 +49,7 @@ Scheme 一覧・ビルド・成果物確認で同じ依存フォルダを使い�
 
 ## xcslotによるビルドの高速化
 
-`xcslot`がインストール済み（`brew install ertembiyik/tap/xcslot`）で、プロジェクトがgit worktree内にある場合、Orchardは自動的にxcslot経由でビルドします。xcslotはworktreeをリポジトリごとの少数の固定スロットへミラーし、スロットのDerivedDataを使い回します。そのため、新しいworktreeの初回ビルドも差分ビルドになり、DerivedDataがworktreeの数だけ増えることもなくなります。Orchardはビルド成果物のコピーからアプリをインストールします。コピーは`~/Library/Caches/Orchard/Products-v1/`配下にdestinationごとに1つ作り、7日間使われていない他のdestinationの分は削除します。ビルドそのものはスロット内のSwift Packageを使います。scheme一覧とビルド成果物の特定には、引き続き上記の共有パッケージディレクトリを使います。
+`xcslot`がインストール済み（`brew install ertembiyik/tap/xcslot`）で、プロジェクトがgit worktree内にある場合、Orchardは自動的にxcslot経由でビルドします。xcslotはworktreeをリポジトリごとの少数の固定スロットへミラーし、スロットのDerivedDataを使い回します。そのため、新しいworktreeの初回ビルドも差分ビルドになり、DerivedDataがworktreeの数だけ増えることもなくなります。Orchardはビルド成果物のコピーからアプリをインストールします。コピーは`~/Library/Caches/Orchard/Products-v1/`配下にdestinationごとに1つ作り、7日間使われていない他のdestinationの分は削除します。Swift Packageはスロット内でだけ解決します。ビルド、scheme一覧、ビルド成果物の特定をすべてスロットで行うため、上記の共有パッケージディレクトリは使いません。
 
 `ORCHARD_XCSLOT=0`を設定すると通常の`xcodebuild`でビルドし、`ORCHARD_XCSLOT=/path/to/xcslot`で使用するバイナリを指定できます。スロット数はxcslotの`~/.config/xcslot/config.json`で設定します。xcslot自体が失敗した場合は、黙ってxcslotなしで再ビルドせず、そのエラーを報告します。
 
