@@ -155,6 +155,8 @@ final class AVDCleanupTests: XCTestCase, @unchecked Sendable {
         let earlier = Date().addingTimeInterval(-2 * 3600)
         let merged = try await repository(f, "merged", branch: "feature/merged", .init())
         try await f.fake.createAVD("merged", owner: merged.path, branch: "feature/merged", lastUsedAt: earlier)
+        let squashed = try await repository(f, "squashed", branch: "feature/squashed", .init(squashed: true))
+        try await f.fake.createAVD("squashed", owner: squashed.path, branch: "feature/squashed", lastUsedAt: earlier)
         let dirty = try await repository(f, "dirty", branch: "feature/dirty", .init(dirty: true))
         try await f.fake.createAVD("dirty", owner: dirty.path, branch: "feature/dirty", lastUsedAt: earlier)
         let open = try await repository(f, "open", branch: "feature/open", .init(merged: false))
@@ -168,9 +170,8 @@ final class AVDCleanupTests: XCTestCase, @unchecked Sendable {
 
         let report = await run(f, apply: true)
         XCTAssertNil(report.error)
-        XCTAssertEqual(report.actions.map(\.name), ["merged"])
-        XCTAssertEqual(report.actions.first?.reason, "merged-into-cached-origin-default")
-        XCTAssertEqual(report.actions.first?.outcome, "removed")
+        XCTAssertEqual(Set(report.actions.map(\.name)), ["merged", "squashed"])
+        XCTAssertTrue(report.actions.allSatisfy { $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" })
         for name in ["dirty", "open", "main", "checkout", "launching"] {
             XCTAssertTrue(FileManager.default.fileExists(atPath: f.toolchain.ini(name).path), name)
         }
@@ -241,7 +242,7 @@ actor AndroidFake {
     var running: [String: String] = [:]
     var heads: [String: String] = [:]
     var reclaims: [String: (owner: String, branch: String)] = [:]
-    struct Repository { var linked = true; var dirty = false; var merged = true; var ownCommits = true }
+    struct Repository { var linked = true; var dirty = false; var merged = true; var squashed = false; var ownCommits = true }
     var repositories: [String: Repository] = [:]
     init(toolchain: AndroidToolchain) { self.toolchain = toolchain }
 
@@ -269,14 +270,21 @@ actor AndroidFake {
 
     func repositoryOutput(_ path: String, _ arguments: [String]) -> String? {
         guard let repository = repositories[path], let head = heads[path] else { return nil }
-        switch Array(arguments.drop { $0 != "rev-parse" && $0 != "symbolic-ref" && $0 != "status" && $0 != "merge-base" && $0 != "rev-list" }) {
+        switch Array(arguments.drop { $0 != "rev-parse" && $0 != "symbolic-ref" && $0 != "status" && $0 != "merge-base"
+                                      && $0 != "merge-tree" && $0 != "diff" && $0 != "log" && $0 != "rev-list" }) {
         case ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD"]:
             let common = "/repo/.git"
             return [path, repository.linked ? common + "/worktrees/x" : common, common, head].joined(separator: "\n")
         case ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]: return "refs/remotes/origin/main"
         case ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]: return repository.dirty ? " M file" : ""
         case ["rev-parse", "HEAD"]: return "head"
-        case ["merge-base", "head", "refs/remotes/origin/main"]: return repository.merged ? "head" : "other"
+        case ["merge-base", "head", "refs/remotes/origin/main"]: return repository.merged && !repository.squashed ? "head" : "other"
+        case ["diff", "--name-only", "--no-renames", "other", "head"]: return "file"
+        case ["log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x00%H",
+              "--max-count=\(ArtifactCleanup.squashSearchLimit)", "other..refs/remotes/origin/main"]:
+            return "\u{0}squash\nfile"
+        case ["merge-tree", "--write-tree", "--no-messages", "squash", "head"]: return repository.squashed ? "squash-tree" : "head-tree"
+        case ["rev-parse", "--verify", "squash^{tree}"]: return "squash-tree"
         case ["rev-list", "--first-parent", "--parents", "head..refs/remotes/origin/main"]:
             return repository.ownCommits ? "merge previous head" : "next head"
         default: return nil
