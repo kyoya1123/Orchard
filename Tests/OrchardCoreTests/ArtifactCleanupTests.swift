@@ -184,6 +184,55 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(windows, ["feature-example"])
     }
 
+    func testAttachedRunOfSquashMergedBranchIsStoppedBeforeItsDeviceIsRemoved() async throws {
+        let runs = AttachedRuns()
+        let f = try fixture(activeRuns: { runs.items }, stopRun: { _ in runs.stopped = true; return true })
+        let id = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedMergedGrace + 60)
+        runs.items = [.init(id: "run", pid: 4242, destination: id, projectFilePath: f.owner.projectPath)]
+        await f.commands.setMerge("squashed", worktree: f.owner.worktreePath)
+
+        let report = await f.worker.run(apply: true, discover: false)
+        XCTAssertNil(report.error)
+        XCTAssertTrue(runs.stopped)
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" })
+    }
+
+    func testContentMergedRecognizesSquashMergesButNotLaterWork() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Orchard Squash-\(UUID().uuidString)").resolvingSymlinksInPath()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        @Sendable func git(_ args: [String]) async throws -> String {
+            try await ProcessRunner.run(executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+                arguments: ["-C", root.path, "-c", "user.name=Orchard", "-c", "user.email=orchard@example.com",
+                            "-c", "commit.gpgsign=false"] + args, currentDirectoryURL: nil)
+        }
+        func commit(_ file: String, _ text: String, _ message: String) async throws -> String {
+            try Data(text.utf8).write(to: root.appendingPathComponent(file))
+            _ = try await git(["add", file])
+            _ = try await git(["commit", "-q", "-m", message])
+            return try await git(["rev-parse", "HEAD"])
+        }
+        _ = try await git(["init", "-q", "-b", "main"])
+        _ = try await commit("a.txt", "one\n", "base")
+        _ = try await git(["checkout", "-q", "-b", "feature"])
+        _ = try await commit("a.txt", "two\n", "change")
+        let head = try await commit("b.txt", "new\n", "add")
+        _ = try await git(["checkout", "-q", "main"])
+        var merged = await ArtifactCleanup.contentMerged(head: head, base: "main", git: git)
+        XCTAssertFalse(merged)
+
+        _ = try await git(["merge", "-q", "--squash", "feature"])
+        _ = try await git(["commit", "-q", "-m", "squash"])
+        _ = try await commit("a.txt", "three\n", "rewrite after the merge")
+        merged = await ArtifactCleanup.contentMerged(head: head, base: "main", git: git)
+        XCTAssertTrue(merged)
+
+        _ = try await git(["checkout", "-q", "feature"])
+        let extra = try await commit("b.txt", "more\n", "after squash")
+        merged = await ArtifactCleanup.contentMerged(head: extra, base: "main", git: git)
+        XCTAssertFalse(merged)
+    }
+
     func testDeviceIsKeptWhenItsAttachedRunDoesNotStop() async throws {
         let runs = AttachedRuns()
         let f = try fixture(activeRuns: { runs.items }, stopRun: { _ in
@@ -635,13 +684,13 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
     }
 
     func testMergedOwnerRequiresCleanNonDefaultBranchAndCachedAncestry() async throws {
-        for mode in ["merged", "dirty", "unmerged", "default", "detached", "missing-remote"] {
+        for mode in ["merged", "squashed", "dirty", "unmerged", "default", "detached", "missing-remote"] {
             let f = try fixture()
             let id = try await simulator(f)
             await f.commands.setMerge(mode, worktree: f.owner.worktreePath)
             let report = await f.worker.run(apply: true, discover: false, scope: .simulators)
-            if mode == "merged" {
-                XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" })
+            if ["merged", "squashed"].contains(mode) {
+                XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "merged-into-cached-origin-default" && $0.outcome == "removed" }, mode)
             } else if mode == "default" {
                 XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "branch-switched" && $0.outcome == "removed" })
             } else {
@@ -781,8 +830,12 @@ actor CleanupCommands {
                     if args.contains("refs/remotes/origin/HEAD") { return mergeMode == "missing-remote" ? "" : "refs/remotes/origin/main" }
                     return mergeMode == "detached" ? "" : (mergeMode == "default" ? "refs/heads/main" : (mergeMode == "renamed-branch" ? "refs/heads/other" : "refs/heads/feature/example"))
                 }
+                if args.contains("diff") { return "Source.swift" }
+                if args.contains("log") { return "\u{0}tip\nOther.swift\n\u{0}squash\nSource.swift" }
+                if args.contains("merge-tree") { return mergeMode == "squashed" && args.contains("squash") ? "squash-tree" : "head-tree" }
+                if args.contains("--verify") { return args.contains("squash^{tree}") ? "squash-tree" : "tip-tree" }
                 if args.contains("rev-parse") { return "abc" }
-                if args.contains("merge-base") { return mergeMode == "unmerged" ? "def" : "abc" }
+                if args.contains("merge-base") { return ["unmerged", "squashed"].contains(mergeMode) ? "def" : "abc" }
                 if args.contains("status") { return mergeMode == "dirty" ? " M Source.swift" : "" }
             }
             if buildDuringPackageCheck { externalBuild = true }

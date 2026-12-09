@@ -76,7 +76,8 @@ struct AVDCleanup: Sendable {
 
     /// Like `ArtifactCleanup.mergedOwner`, but the marker has no repository path:
     /// the worktree must be a linked worktree root on the marked branch, clean,
-    /// and its HEAD an ancestor of the cached `origin/HEAD`. With `ownCommits`,
+    /// and its HEAD an ancestor of the cached `origin/HEAD` or squash-merged into
+    /// it (`ArtifactCleanup.contentMerged`). With `ownCommits`,
     /// HEAD must also have reached the base off its first-parent line, so a
     /// fresh worktree with no commits of its own does not count. Git errors
     /// never establish a merge.
@@ -88,10 +89,13 @@ struct AVDCleanup: Sendable {
               paths[3] == "refs/heads/" + branch,
               let base = try? await git(marker.worktreePath, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]),
               base.hasPrefix("refs/remotes/origin/"), branch != base.dropFirst("refs/remotes/origin/".count),
-              let head = try? await git(marker.worktreePath, ["rev-parse", "HEAD"]), !head.isEmpty,
-              (try? await git(marker.worktreePath, ["merge-base", head, base])) == head,
-              // Last: a full status of a large worktree is the slowest query.
-              (try? await git(marker.worktreePath, ["status", "--porcelain", "--untracked-files=all",
+              let head = try? await git(marker.worktreePath, ["rev-parse", "HEAD"]), !head.isEmpty else { return false }
+        if (try? await git(marker.worktreePath, ["merge-base", head, base])) != head {
+            guard await ArtifactCleanup.contentMerged(head: head, base: base,
+                                                      git: { try await git(marker.worktreePath, $0) }) else { return false }
+        }
+        // Last: a full status of a large worktree is the slowest query.
+        guard (try? await git(marker.worktreePath, ["status", "--porcelain", "--untracked-files=all",
                   "--ignore-submodules=none"]))?.isEmpty == true else { return false }
         guard ownCommits else { return true }
         guard let chain = try? await git(marker.worktreePath, ["rev-list", "--first-parent", "--parents", "\(head)..\(base)"]),

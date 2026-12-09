@@ -40,6 +40,7 @@ public struct ArtifactCleanup: Sendable {
     static let templateRetention: TimeInterval = 30 * 86400
     static let simulatorRetention: TimeInterval = 86400
     static let bootedMergedGrace: TimeInterval = 3600
+    static let squashSearchLimit = 300
 
     struct LiveRun: Sendable, Equatable {
         let id: String
@@ -449,15 +450,42 @@ public struct ArtifactCleanup: Sendable {
               SimulatorBaseService.simulatorName(forBranch: String(branch.dropFirst("refs/heads/".count))) == simulatorName,
               branch != "refs/heads/" + base.dropFirst("refs/remotes/origin/".count) else { return false }
         let head = try await git(owner.worktreePath, ["rev-parse", "HEAD"])
-        guard !head.isEmpty, try await git(owner.repositoryPath, ["merge-base", head, base]) == head else { return false }
+        guard !head.isEmpty else { return false }
+        if try await git(owner.repositoryPath, ["merge-base", head, base]) != head {
+            guard await Self.contentMerged(head: head, base: base, git: { try await git(owner.repositoryPath, $0) }) else { return false }
+        }
         // Last: a full status of a large worktree is the slowest query.
         return try await git(owner.worktreePath, ["status", "--porcelain", "--untracked-files=all",
             "--ignore-submodules=none"]).isEmpty
     }
 
+    /// A squash or rebase merge leaves HEAD off the base. It is merged when a base
+    /// commit that changed every file the branch changed already holds the branch:
+    /// merging HEAD into that commit changes nothing. The current base tip would
+    /// conflict once those files change again after the merge. A conflict or Git
+    /// error is never a merge.
+    static func contentMerged(head: String, base: String, git: ([String]) async throws -> String) async -> Bool {
+        guard let mergeBase = try? await git(["merge-base", head, base]), !mergeBase.isEmpty,
+              let changed = try? await git(["diff", "--name-only", "--no-renames", mergeBase, head]), !changed.isEmpty,
+              let log = try? await git(["log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only",
+                                        "--format=%x00%H", "--max-count=\(squashSearchLimit)", "\(mergeBase)..\(base)"])
+        else { return false }
+        let files = Set(changed.split(separator: "\n"))
+        for entry in log.split(separator: "\0") {
+            let lines = entry.split(separator: "\n")
+            guard let commit = lines.first.map(String.init), files.isSubset(of: Set(lines.dropFirst())),
+                  let merged = try? await git(["merge-tree", "--write-tree", "--no-messages", commit, head]),
+                  let tree = merged.split(separator: "\n").first,
+                  let commitTree = try? await git(["rev-parse", "--verify", "\(commit)^{tree}"]) else { continue }
+            if String(tree) == commitTree { return true }
+        }
+        return false
+    }
+
     /// A worktree just created from the default branch is merged too. Only a HEAD
     /// that reached the base through a merge commit, off its first-parent line,
-    /// shows that the branch's own work was merged.
+    /// or a squashed HEAD that is not on that line at all, shows that the
+    /// branch's own work was merged.
     private func ownCommitsMerged(_ owner: ArtifactOwner, simulatorName: String) async throws -> Bool {
         guard try await mergedOwner(owner, simulatorName: simulatorName) else { return false }
         let head = try await git(owner.worktreePath, ["rev-parse", "HEAD"])
