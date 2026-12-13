@@ -298,6 +298,86 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(windows, ["feature-example"])
     }
 
+    func testUntouchedBootedDeviceIsOnlyStopped() async throws {
+        let closed = ClosedWindows()
+        let f = try fixture(closeWindow: { name, _, _, _ in await closed.add(name) })
+        let id = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedIdleGrace + 60)
+        await f.commands.setInputLog("")
+        let preview = await f.worker.run(apply: false, discover: false)
+        XCTAssertTrue(preview.actions.contains { $0.target == id && $0.reason == "idle" && $0.outcome == "would-stop" })
+        var calls = await f.commands.verbs
+        XCTAssertFalse(calls.contains("shutdown"))
+
+        let report = await f.worker.run(apply: true, discover: false)
+        XCTAssertNil(report.error)
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "idle" && $0.outcome == "stopped" })
+        calls = await f.commands.verbs
+        XCTAssertTrue(calls.contains("shutdown"))
+        XCTAssertFalse(calls.contains("delete"))
+        let windows = await closed.items
+        XCTAssertEqual(windows, ["feature-example"])
+    }
+
+    func testUntouchedBootedDeviceStopsItsAttachedRunFirst() async throws {
+        let runs = AttachedRuns()
+        let f = try fixture(activeRuns: { runs.items }, stopRun: { _ in
+            runs.stopped = true
+            await runs.commands?.note("stop")
+            return true
+        })
+        runs.commands = f.commands
+        let id = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedIdleGrace + 60)
+        runs.items = [.init(id: "run", pid: 4242, destination: id, projectFilePath: f.owner.projectPath)]
+        await f.commands.addProcess("555", path: f.worker.devices
+            .appendingPathComponent("\(id)/data/Containers/Bundle/Application/A/App.app/App").path)
+        await f.commands.setInputLog("")
+
+        let report = await f.worker.run(apply: true, discover: false)
+        let calls = await f.commands.verbs
+        XCTAssertEqual(calls.filter { ["stop", "shutdown", "delete"].contains($0) }, ["stop", "shutdown"])
+        XCTAssertTrue(report.actions.contains { $0.target == "run" && $0.reason == "idle" && $0.outcome == "stopped" })
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "idle" && $0.outcome == "stopped" })
+    }
+
+    func testRecentlyUsedBootedDeviceIsNotStoppedAsIdle() async throws {
+        for usage in ["input", "unreadable-log", "orchard"] {
+            let f = try fixture()
+            let age = usage == "orchard" ? ArtifactCleanup.bootedIdleGrace - 60 : ArtifactCleanup.bootedIdleGrace + 60
+            let id = try await simulator(f, state: "Booted", age: age)
+            if usage == "unreadable-log" { await f.commands.setInputLog(nil) }
+            if usage == "orchard" { await f.commands.setInputLog("") }
+
+            let report = await f.worker.run(apply: true, discover: false)
+            let calls = await f.commands.verbs
+            XCTAssertFalse(calls.contains("shutdown"), usage)
+            XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "booted-or-transitioning" && $0.outcome == "preserved" }, usage)
+        }
+    }
+
+    func testRecentlyUsedMergedDeviceIsNotStoppedAsIdle() async throws {
+        let f = try fixture()
+        _ = try await simulator(f, state: "Booted", age: ArtifactCleanup.bootedMergedGrace - 60)
+        await f.commands.setMerge("feature", worktree: f.owner.worktreePath)
+        await f.commands.setInputLog("")
+        _ = await f.worker.run(apply: true, discover: false)
+        _ = await f.worker.run(apply: true, discover: false)
+        let calls = await f.commands.verbs
+        XCTAssertFalse(calls.contains { ["shutdown", "delete"].contains($0) })
+    }
+
+    func testOrphanProcessOfSymlinkedDeviceSetIsKilledBeforeDelete() async throws {
+        let f = try fixture()
+        let real = f.root.appendingPathComponent("External/SimulatorDevices")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: f.worker.devices, withDestinationURL: real)
+        let id = try await simulator(f, age: 3 * 86400)
+        await f.commands.addProcess("4242", path: real.appendingPathComponent("\(id)/data/Containers/Bundle/Application/X/App.app/App").path)
+        let report = await f.worker.run(apply: true, discover: false, scope: .simulators)
+        let calls = await f.commands.verbs
+        XCTAssertLessThan(try XCTUnwrap(calls.firstIndex(of: "kill")), try XCTUnwrap(calls.firstIndex(of: "delete")))
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.outcome == "removed" })
+    }
+
     func testRecentShutdownDeviceOfFolderReusedForAnotherBranchIsRemoved() async throws {
         let f = try fixture()
         let id = try await simulator(f)
@@ -783,6 +863,8 @@ actor CleanupCommands {
     var mergeWorktree = ""
     var processes: [String: String] = [:]
     var processesSurviveKill = false
+    var inputLog: String? = "2033-05-18 03:33:20.000 Df backboardd[1:2] [com.apple.BackBoard:TouchEvents] contact 1 presence: touching\n"
+    func setInputLog(_ log: String?) { inputLog = log }
     func addProcess(_ pid: String, path: String, surviveKill: Bool = false) {
         processes[pid] = path
         processesSurviveKill = surviveKill
@@ -855,6 +937,9 @@ actor CleanupCommands {
         case "delete":
             devices.removeValue(forKey: args[4])
             return ""
+        case "spawn":
+            guard let inputLog else { throw OrchardError.message("log show failed") }
+            return "Timestamp               Ty Process[PID:TID]\n" + inputLog
         default: throw OrchardError.message("Unexpected simctl verb")
         }
     }
