@@ -40,6 +40,7 @@ public struct ArtifactCleanup: Sendable {
     static let templateRetention: TimeInterval = 30 * 86400
     static let simulatorRetention: TimeInterval = 86400
     static let bootedMergedGrace: TimeInterval = 3600
+    static let bootedIdleGrace: TimeInterval = 1800
     static let squashSearchLimit = 300
 
     struct LiveRun: Sendable, Equatable {
@@ -519,6 +520,34 @@ public struct ArtifactCleanup: Sendable {
         return runs
     }
 
+    /// UI automation and manual use leave no usage metadata, but the device's own
+    /// backboardd logs every touch and key event. CPU time is no substitute: a
+    /// looping video or animation keeps it rising with nobody at the device.
+    /// Merged owners are left to the merged rule, which deletes the device afterwards.
+    private func idleCandidate(_ record: ArtifactSimulator, _ device: Device) async throws -> Bool {
+        guard let lastUse = lastUse(record, device),
+              lastUse < now().timeIntervalSince1970 - Self.bootedIdleGrace,
+              try await !allOwnersMerged(record) else { return false }
+        return try await !recentInput(device)
+    }
+
+    /// Returns the first run whose stop was not confirmed.
+    private func stopRuns(_ runs: [LiveRun], reason: String, name: String, report: inout CleanupReport) async -> LiveRun? {
+        for run in runs {
+            guard await stopRun(run) else { return run }
+            report.actions.append(.init(target: run.id, reason: reason, outcome: "stopped", name: name))
+        }
+        return nil
+    }
+
+    /// An unreadable log counts as input.
+    private func recentInput(_ device: Device) async throws -> Bool {
+        guard let log = try? await simctl(["spawn", device.udid, "log", "show", "--style", "compact",
+            "--last", "\(Int(Self.bootedIdleGrace / 60))m", "--predicate",
+            #"subsystem == "com.apple.BackBoard" AND category IN {"TouchEvents", "EventDelivery"}"#]) else { return true }
+        return log.split(separator: "\n").contains { $0.first?.isNumber == true }
+    }
+
     private func simulatorReason(_ record: ArtifactSimulator, device: Device) async throws -> String? {
         guard !record.owners.isEmpty else { return nil }
         if try record.owners.allSatisfy({ try !worktreeExists($0) }) { return "missing-worktree" }
@@ -563,8 +592,9 @@ public struct ArtifactCleanup: Sendable {
     // data directory was orphaned by an earlier teardown. Such processes have been
     // seen spinning at several cores' worth of CPU for days after their device was deleted.
     private func deviceProcesses(_ device: Device) async throws -> [String] {
-        let root = devices.appendingPathComponent(device.udid).path
-        return try await processes().filter { Self.contains($0.path, in: root) }.map(\.pid)
+        // ps reports executables by their real path, which differs when the device set is a symlink.
+        let roots = Set([devices, devices.resolvingSymlinksInPath()].map { $0.appendingPathComponent(device.udid).path })
+        return try await processes().filter { process in roots.contains { Self.contains(process.path, in: $0) } }.map(\.pid)
     }
 
     private func terminateDeviceProcesses(_ device: Device) async throws -> Bool {
@@ -668,7 +698,9 @@ public struct ArtifactCleanup: Sendable {
                 let orphanedBoot = initial.state == "Booted" ? try ownersMissing(entry) : false
                 let switchedBoot = initial.state == "Booted" && !orphanedBoot ? await branchSwitched(entry) : false
                 let mergedBoot = initial.state == "Booted" && !orphanedBoot && !switchedBoot ? try await allOwnersMerged(entry) : false
-                guard initial.state == "Shutdown" || orphanedBoot || switchedBoot || mergedBoot else {
+                let idleBoot = initial.state == "Booted" && !orphanedBoot && !switchedBoot && !mergedBoot
+                    ? try await idleCandidate(entry, initial) : false
+                guard initial.state == "Shutdown" || orphanedBoot || switchedBoot || mergedBoot || idleBoot else {
                     report.actions.append(action("booted-or-transitioning", "preserved")); continue
                 }
                 var leases: [ArtifactLease] = []
@@ -690,14 +722,27 @@ public struct ArtifactCleanup: Sendable {
                 let liveBooted = device.state == "Booted" ? try !ownersMissing(record) : false
                 let bootedSwitched = liveBooted ? await branchSwitched(record) : false
                 var runs: [LiveRun] = []
+                var stopOnly: String? = bootedSwitched ? "branch-switched" : nil
                 if liveBooted, !bootedSwitched {
-                    guard let attached = try await bootedMergedRuns(record, device) else {
+                    if let attached = try await bootedMergedRuns(record, device) {
+                        runs = attached
+                    } else if try await idleCandidate(record, device) {
+                        stopOnly = "idle"
+                        runs = activeRuns().filter { $0.destination == record.udid }
+                    } else {
                         report.actions.append(action("booted-or-transitioning", "preserved")); continue
                     }
-                    runs = attached
                 }
-                if bootedSwitched {
-                    guard apply else { report.actions.append(action("branch-switched", "would-stop")); continue }
+                if let stopOnly {
+                    guard apply else {
+                        for run in runs {
+                            report.actions.append(.init(target: run.id, reason: stopOnly, outcome: "would-stop", name: record.name))
+                        }
+                        report.actions.append(action(stopOnly, "would-stop")); continue
+                    }
+                    if let unstopped = await stopRuns(runs, reason: stopOnly, name: record.name, report: &report) {
+                        report.actions.append(action("run-stop-unconfirmed: \(unstopped.id)", "preserved")); continue
+                    }
                     await closeWindow(of: device, report: &report)
                     shutdownRequested = true
                     _ = try await simctl(["shutdown", device.udid])
@@ -706,7 +751,7 @@ public struct ArtifactCleanup: Sendable {
                         throw OrchardError.message("Targeted shutdown is not confirmed; not retrying")
                     }
                     current = stopped
-                    report.actions.append(action("branch-switched", "stopped")); continue
+                    report.actions.append(action(stopOnly, "stopped")); continue
                 }
                 guard let reason = try await simulatorReason(record, device: device) else {
                     report.actions.append(action(lastUse(record, device) == nil ? "unknown-last-use" : "recent-or-unmerged", "preserved")); continue
@@ -728,12 +773,7 @@ public struct ArtifactCleanup: Sendable {
                     }
                 }
                 if apply {
-                    var unstopped: LiveRun?
-                    for run in runs {
-                        guard await stopRun(run) else { unstopped = run; break }
-                        report.actions.append(.init(target: run.id, reason: reason, outcome: "stopped", name: record.name))
-                    }
-                    if let unstopped {
+                    if let unstopped = await stopRuns(runs, reason: reason, name: record.name, report: &report) {
                         report.actions.append(action("run-stop-unconfirmed: \(unstopped.id)", "preserved")); continue
                     }
                 } else {
