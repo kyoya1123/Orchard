@@ -59,6 +59,23 @@ final class AVDCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(commands.contains { $0.contains("ANDROID_AVD_HOME=\(f.toolchain.avdHome.path)") && $0.suffix(4).elementsEqual(["delete", "avd", "-n", "feature-x"]) })
     }
 
+    func testSymlinkedAVDHomeIsCollected() async throws {
+        let f = try fixture()
+        let external = f.root.appendingPathComponent("external")
+        try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: f.toolchain.avdHome.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: f.toolchain.avdHome, withDestinationURL: external)
+        let owner = try worktree(f, "repo")
+        try await f.fake.createAVD("feature-x", owner: owner.path)
+        try FileManager.default.removeItem(at: owner)
+
+        let report = await run(f, apply: true)
+        XCTAssertNil(report.error)
+        XCTAssertTrue(report.actions.contains { $0.name == "feature-x" && $0.outcome == "removed" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: external.appendingPathComponent("feature-x.avd").path))
+        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: f.toolchain.avdHome.path))
+    }
+
     func testFolderReusedForAnotherBranchStopsAndRemovesImmediately() async throws {
         let f = try fixture()
         let owner = try worktree(f, "repo")
