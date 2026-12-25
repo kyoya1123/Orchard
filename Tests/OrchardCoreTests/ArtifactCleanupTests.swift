@@ -385,14 +385,6 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         await f.commands.setMerge("renamed-branch", worktree: f.owner.worktreePath)
         let report = await f.worker.run(apply: true, discover: false)
         XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "branch-switched" && $0.outcome == "removed" })
-
-        let same = try fixture()
-        let kept = try await simulator(same, age: ArtifactCleanup.simulatorRetention + 60)
-        await same.commands.setDates(kept, used: nil, booted: nil)
-        await same.commands.setOpenPath(same.owner.worktreePath + "/Source.swift")
-        await same.commands.setMerge("unmerged", worktree: same.owner.worktreePath)
-        let preserved = await same.worker.run(apply: true, discover: false)
-        XCTAssertTrue(preserved.actions.contains { $0.target == kept && $0.reason == "external-use" })
     }
 
     func testBootedDeviceOfSameBranchOrDetachedHeadKeepsRunning() async throws {
@@ -728,12 +720,50 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(windows, ["feature-example"])
     }
 
-    func testExternalWorktreeProcessAndExternalBuildProtectOldSimulator() async throws {
+    func testProcessInOwnerWorktreeDoesNotProtectOldSimulator() async throws {
+        let f = try fixture()
+        let id = try await simulator(f, age: 3 * 86400)
+        await f.commands.addProcess("777", path: f.owner.worktreePath)
+        let report = await f.worker.run(apply: true, discover: false, scope: .simulators)
+        XCTAssertTrue(report.actions.contains { $0.target == id && $0.reason == "unused-over-1-day" && $0.outcome == "removed" })
+    }
+
+    func testDerivedDataBehindSymlinkIsCollected() async throws {
+        let f = try fixture(existing: false)
+        let real = f.root.appendingPathComponent("External/DerivedData")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: f.worker.derivedData, withDestinationURL: real)
+        let dd = try cache(f)
+        let interrupted = real.appendingPathComponent(".orchard-cleanup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: interrupted, withIntermediateDirectories: true)
+        try f.store.write(ArtifactCleanup.Trash(path: interrupted.path),
+                          to: f.store.root.appendingPathComponent("trash/\(interrupted.lastPathComponent).json"))
+        let report = await f.worker.run(apply: true, discover: false)
+        XCTAssertNil(report.error)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dd.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: interrupted.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f.worker.derivedData.path))
+    }
+
+    func testOnlyAnAppliedFullPassPostponesTheNextOne() async throws {
+        let f = try fixture()
+        XCTAssertTrue(f.worker.fullPassIsDue())
+        _ = await f.worker.run(apply: true, discover: false, scope: .devices)
+        _ = await f.worker.run(apply: false, discover: false)
+        XCTAssertTrue(f.worker.fullPassIsDue())
+        _ = await f.worker.run(apply: true, discover: false)
+        XCTAssertFalse(f.worker.fullPassIsDue())
+    }
+
+    func testOpenDeviceDataAndExternalBuildProtectOldSimulator() async throws {
         for externalBuild in [true, false] {
             let f = try fixture()
-            _ = try await simulator(f, age: 3 * 86400)
+            let real = f.root.appendingPathComponent("External/SimulatorDevices")
+            try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: f.worker.devices, withDestinationURL: real)
+            let id = try await simulator(f, age: 3 * 86400)
             if externalBuild { await f.commands.setBusy(external: true) }
-            else { await f.commands.setOpenPath(f.owner.worktreePath) }
+            else { await f.commands.setOpenPath(real.appendingPathComponent("\(id)/data").path) }
             let report = await f.worker.run(apply: true, discover: false, scope: .simulators)
             XCTAssertTrue(report.actions.contains { $0.reason == "external-use" && $0.outcome == "preserved" })
             let calls = await f.commands.verbs

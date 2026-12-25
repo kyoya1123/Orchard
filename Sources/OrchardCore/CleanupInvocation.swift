@@ -7,13 +7,16 @@ public struct CleanupInvocation: Sendable {
     let lockTimeout: Duration
     let retryTimeout: Duration
     let retryDelay: Duration
+    let passInterval: Duration
     public init() { self.init(store: ArtifactStore()) }
     init(store: ArtifactStore, lockTimeout: Duration = .seconds(2),
-         retryTimeout: Duration = .seconds(30), retryDelay: Duration = .milliseconds(500)) {
+         retryTimeout: Duration = .seconds(30), retryDelay: Duration = .milliseconds(500),
+         passInterval: Duration = .seconds(60)) {
         self.store = store
         self.lockTimeout = lockTimeout
         self.retryTimeout = retryTimeout
         self.retryDelay = retryDelay
+        self.passInterval = passInterval
     }
     struct Request: Codable, Equatable { let id: UUID; let requestedAt: Date }
     var pending: URL { store.root.appendingPathComponent("invocation-pending.json") }
@@ -28,7 +31,9 @@ public struct CleanupInvocation: Sendable {
 
     public func drain(directories: [URL]) async {
         await drain {
-            await ArtifactCleanup().run(apply: true, directories: directories, discover: false, scope: .devices)
+            let cleanup = ArtifactCleanup()
+            let full = cleanup.fullPassIsDue()
+            return await cleanup.run(apply: true, directories: directories, discover: full, scope: full ? .all : .devices)
         }
     }
 
@@ -61,9 +66,12 @@ public struct CleanupInvocation: Sendable {
                 try store.write(request, to: store.root.appendingPathComponent("invocation-completed.json"))
                 let errorFile = store.root.appendingPathComponent("invocation-error.json")
                 if FileManager.default.fileExists(atPath: errorFile.path) { try FileManager.default.removeItem(at: errorFile) }
-                if try store.read(Request.self, at: pending) == request {
-                    try FileManager.default.removeItem(at: pending)
-                }
+                let superseded = try store.read(Request.self, at: pending) != request
+                if !superseded { try FileManager.default.removeItem(at: pending) }
+                finish.close()
+                // Polling commands enqueue faster than a pass completes. Without a
+                // pause cleanup.lock is never free for a full or manual collection.
+                if superseded { try await Task.sleep(for: passInterval) }
             }
         } catch {
             // Retain pending request on failure; a future invocation retries.

@@ -42,6 +42,7 @@ public struct ArtifactCleanup: Sendable {
     static let bootedMergedGrace: TimeInterval = 3600
     static let bootedIdleGrace: TimeInterval = 1800
     static let squashSearchLimit = 300
+    static let fullPassInterval: TimeInterval = 3600
 
     struct LiveRun: Sendable, Equatable {
         let id: String
@@ -163,9 +164,22 @@ public struct ArtifactCleanup: Sendable {
             report.error = String(describing: error)
         }
         if !report.alreadyRunning {
+            if apply, scope == .all, report.error == nil {
+                try? store.write(FullPass(completedAt: now()), to: fullPassURL)
+            }
             try? store.write(report, to: store.root.appendingPathComponent("last-report.json"))
         }
         return report
+    }
+
+    struct FullPass: Codable { let completedAt: Date }
+    private var fullPassURL: URL { store.root.appendingPathComponent("full-pass.json") }
+
+    /// A full collection is skipped while a devices-only pass holds the lock, and
+    /// frequent commands keep such passes running, so the drain has to run it.
+    func fullPassIsDue() -> Bool {
+        guard let last = try? store.read(FullPass.self, at: fullPassURL) else { return true }
+        return now().timeIntervalSince(last.completedAt) >= Self.fullPassInterval
     }
 
     private func discoverOwners(directories: [URL]) async throws {
@@ -306,8 +320,10 @@ public struct ArtifactCleanup: Sendable {
 
     private func cleanDerivedData(owners: [ArtifactProject], settings: Settings, apply: Bool,
                                   report: inout CleanupReport) async throws {
-        guard FileManager.default.fileExists(atPath: derivedData.path),
-              try derivedData.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { return }
+        // The root may be a symlink to another volume. FileManager cannot enumerate
+        // a symlink URL, and lsof reports open files by their real path.
+        let derivedData = derivedData.resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: derivedData.path) else { return }
         for directory in try FileManager.default.contentsOfDirectory(at: derivedData,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
             do {
@@ -377,7 +393,7 @@ public struct ArtifactCleanup: Sendable {
     private func drainTrash(report: inout CleanupReport) throws {
         for item in try store.all(Trash.self, in: "trash") {
             let path = URL(fileURLWithPath: item.path)
-            guard path.deletingLastPathComponent().standardizedFileURL == derivedData.standardizedFileURL,
+            guard path.deletingLastPathComponent().resolvingSymlinksInPath().path == derivedData.resolvingSymlinksInPath().path,
                   path.lastPathComponent.hasPrefix(".orchard-cleanup-"),
                   UUID(uuidString: String(path.lastPathComponent.dropFirst(".orchard-cleanup-".count))) != nil else { continue }
             if FileManager.default.fileExists(atPath: path.path) {
@@ -610,11 +626,11 @@ public struct ArtifactCleanup: Sendable {
         return try await deviceProcesses(device).isEmpty
     }
 
-    /// Files open in a folder reused for another branch belong to that branch's
-    /// session, and a merged worktree is often still the working directory of the
-    /// agent session that finished it, so neither is evidence that this device is in use.
-    private func simulatorPaths(_ device: Device, _ owners: Set<ArtifactOwner>, includeWorktrees: Bool) -> [String] {
-        [devices.appendingPathComponent(device.udid).path] + (includeWorktrees ? owners.map(\.worktreePath) : [])
+    /// Files open in an owner worktree are not evidence that this device is in use:
+    /// agent sessions, shells and daemons keep one as their working directory for
+    /// days, and the main checkout also contains every nested worktree.
+    private func simulatorPaths(_ device: Device) -> [String] {
+        [devices, devices.resolvingSymlinksInPath()].map { $0.appendingPathComponent(device.udid).path }
     }
 
     /// A booted device counts as current use, except when every owner worktree
@@ -760,9 +776,7 @@ public struct ArtifactCleanup: Sendable {
                 guard device.state == "Shutdown" || (booted && ["missing-worktree", "merged-into-cached-origin-default"].contains(reason)) else {
                     report.actions.append(action("booted-or-transitioning", "preserved")); continue
                 }
-                let switched = reason == "missing-worktree" ? false : await branchSwitched(record)
-                let usagePaths = simulatorPaths(device, record.owners,
-                    includeWorktrees: !switched && reason != "merged-into-cached-origin-default")
+                let usagePaths = simulatorPaths(device)
                 // A booted device's own system processes always have its data open,
                 // so external use is judged after the targeted shutdown instead.
                 if !booted {
