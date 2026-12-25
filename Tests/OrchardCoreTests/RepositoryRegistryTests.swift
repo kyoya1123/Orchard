@@ -149,6 +149,32 @@ final class RepositoryRegistryTests: XCTestCase {
         XCTAssertTrue(missing.isEmpty)
     }
 
+    func testDiscoveredGitInfoMatchesAskingEachWorktree() async throws {
+        let root = try temporaryDirectory()
+        let repo = root.appendingPathComponent("repo")
+        let main = try await repository(at: repo, nested: "ios")
+        let worktrees = repo.appendingPathComponent(".claude/worktrees")
+        try await git(repo, ["worktree", "add", "-b", "feature/日本語", worktrees.appendingPathComponent("with space").path])
+        try await git(worktrees.appendingPathComponent("with space"),
+                      ["-c", "commit.gpgsign=false", "commit", "--allow-empty", "--date=2001-01-01T00:00:00Z", "-m", "older"])
+        try await git(repo, ["worktree", "add", "--detach", worktrees.appendingPathComponent("detached").path])
+        let unborn = worktrees.appendingPathComponent("unborn")
+        try await git(repo, ["worktree", "add", "--detach", unborn.path])
+        try await git(unborn, ["checkout", "--orphan", "unborn"])
+        // Without its `.git`, Git resolves this directory to the enclosing checkout.
+        let orphaned = worktrees.appendingPathComponent("orphaned")
+        try await git(repo, ["worktree", "add", "-b", "orphaned", orphaned.path])
+        try FileManager.default.removeItem(at: orphaned.appendingPathComponent(".git"))
+        let nestedRepository = try await repository(at: worktrees.appendingPathComponent("detached/vendor"))
+
+        let discovered = await WorktreeContextResolver().resolve(fromConfiguredDirectoryURLs: [main.rootURL, nestedRepository.rootURL])
+        XCTAssertEqual(discovered.count, 6)
+        for context in discovered {
+            let expected = await GitService().info(from: context.project.rootURL)
+            XCTAssertEqual(context.gitInfo, expected, context.project.rootURL.path)
+        }
+    }
+
     func testBareRepositoryUsesLinkedWorktreeRatherThanBareDirectory() async throws {
         let root = try temporaryDirectory()
         let source = root.appendingPathComponent("source")

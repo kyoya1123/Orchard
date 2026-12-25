@@ -59,6 +59,44 @@ public struct GitService: Sendable {
         return Date(timeIntervalSince1970: seconds)
     }
 
+    /// Same values as `info(from:)` for every worktree of the repository, in
+    /// two `git` calls however many worktrees there are.
+    func worktreeInfos(from repositoryURL: URL) async -> [GitInfo] {
+        guard let output = try? await ProcessRunner.run(
+            executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+            arguments: ["-C", repositoryURL.path, "worktree", "list", "--porcelain", "-z"],
+            currentDirectoryURL: nil
+        ) else { return [] }
+
+        let worktrees = output.components(separatedBy: "\0\0").compactMap { record -> (root: URL, head: String?, branch: String?)? in
+            let lines = record.components(separatedBy: "\0")
+            func value(_ key: String) -> String? {
+                lines.first { $0.hasPrefix(key + " ") }.map { String($0.dropFirst(key.count + 1)) }
+            }
+            guard !lines.contains("bare"), let path = value("worktree") else { return nil }
+            let branch = value("branch").map { $0.hasPrefix("refs/heads/") ? String($0.dropFirst("refs/heads/".count)) : $0 }
+            return (URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL, value("HEAD"), branch)
+        }
+
+        // A branch without commits reports an all-zero HEAD.
+        let heads = Set(worktrees.compactMap(\.head)).filter { $0.contains { $0 != "0" } }
+        var dates: [String: Date] = [:]
+        if !heads.isEmpty {
+            guard let log = try? await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/git"),
+                arguments: ["-C", repositoryURL.path, "log", "--no-walk", "--ignore-missing", "--format=%H %ct"] + heads.sorted(),
+                currentDirectoryURL: nil
+            ) else { return [] }
+            for line in log.split(separator: "\n") {
+                let fields = line.split(separator: " ")
+                guard fields.count == 2, let seconds = TimeInterval(fields[1]) else { continue }
+                dates[String(fields[0])] = Date(timeIntervalSince1970: seconds)
+            }
+        }
+
+        return worktrees.map { GitInfo(rootURL: $0.root, branchName: $0.branch, lastModified: $0.head.flatMap { dates[$0] }) }
+    }
+
     public func worktreeRootURLs(from repositoryURL: URL) async -> [URL] {
         guard let output = try? await ProcessRunner.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/git"),

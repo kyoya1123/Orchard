@@ -46,9 +46,20 @@ public struct WorktreeContextResolver: Sendable {
         var nestedProjectDirectories: [URL: Set<String>] = [:]
         // The same worktree is typically reached from several of the passes below.
         var gitInfoByPath: [String: GitInfo?] = [:]
+        var worktreeInfoByRoot: [String: GitInfo] = [:]
         func info(from url: URL) async -> GitInfo? {
             if let cached = gitInfoByPath[url.path] { return cached }
-            let info = await gitService.info(from: url)
+            var info: GitInfo?
+            if let root = checkoutRoot(containing: url) {
+                if worktreeInfoByRoot[root.path] == nil {
+                    for worktree in await gitService.worktreeInfos(from: root) {
+                        worktreeInfoByRoot[worktree.rootURL.path] = worktree
+                    }
+                }
+                info = worktreeInfoByRoot[root.path]
+            }
+            // Submodules and broken checkouts are not in the worktree list.
+            if info == nil { info = await gitService.info(from: url) }
             gitInfoByPath[url.path] = info
             return info
         }
@@ -106,6 +117,18 @@ public struct WorktreeContextResolver: Sendable {
         if buckets[context.id] == nil {
             buckets[context.id] = context
         }
+    }
+
+    /// A directory listed as a worktree may have lost its `.git`, in which case
+    /// Git resolves it to the enclosing checkout, so the list alone is not enough.
+    private func checkoutRoot(containing url: URL) -> URL? {
+        var current = url.resolvingSymlinksInPath().standardizedFileURL
+        while !containsGitMetadata(in: current) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { return nil }
+            current = parent
+        }
+        return current
     }
 
     private func repositoryRootCandidates(inside directoryURL: URL) -> [URL] {
