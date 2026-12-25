@@ -1,6 +1,6 @@
 import Foundation
 
-public struct GitInfo: Equatable, Sendable {
+public struct GitInfo: Codable, Equatable, Sendable {
     public let rootURL: URL
     public let branchName: String?
     public let lastModified: Date?
