@@ -3,12 +3,12 @@ import Foundation
 import XCTest
 
 final class CleanupInvocationTests: XCTestCase, @unchecked Sendable {
-    func fixture() throws -> CleanupInvocation {
+    func fixture(passInterval: Duration = .zero) throws -> CleanupInvocation {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("CleanupInvocation-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         return CleanupInvocation(store: ArtifactStore(root: root), lockTimeout: .milliseconds(80),
-            retryTimeout: .milliseconds(80), retryDelay: .milliseconds(10))
+            retryTimeout: .milliseconds(80), retryDelay: .milliseconds(10), passInterval: passInterval)
     }
 
     func testSuccessAcknowledgesTheCollectedRequest() async throws {
@@ -87,6 +87,22 @@ final class CleanupInvocationTests: XCTestCase, @unchecked Sendable {
         let count = await passes.count
         XCTAssertEqual(count, 2)
         XCTAssertFalse(FileManager.default.fileExists(atPath: invocation.pending.path))
+    }
+
+    func testPassesForContinuousRequestsLeaveTheCollectorFreeInBetween() async throws {
+        let invocation = try fixture(passInterval: .milliseconds(300))
+        try await invocation.enqueue()
+        let passes = InvocationPasses()
+        let start = ContinuousClock.now
+        await invocation.drain {
+            if await passes.next() == 1 {
+                do { try await invocation.enqueue() } catch { XCTFail("\(error)") }
+            }
+            return CleanupReport()
+        }
+        let count = await passes.count
+        XCTAssertEqual(count, 2)
+        XCTAssertGreaterThanOrEqual(start.duration(to: .now), .milliseconds(300))
     }
 }
 
