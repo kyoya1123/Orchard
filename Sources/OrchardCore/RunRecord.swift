@@ -10,7 +10,7 @@ public struct RunRecord: Codable, Identifiable, Sendable {
         case stopped
     }
 
-    /// Destination fields flattened for serialization (the model type isn't Codable).
+    /// Destination fields as stored on disk, kept separate from the model type so its changes don't break old records.
     public struct Destination: Codable, Sendable {
         public let id: String
         public let name: String

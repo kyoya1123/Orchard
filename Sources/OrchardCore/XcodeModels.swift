@@ -1,7 +1,7 @@
 import Foundation
 
-public struct XcodeProject: Equatable, Sendable {
-    public enum Kind: Sendable {
+public struct XcodeProject: Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
         case workspace
         case project
     }
@@ -30,8 +30,8 @@ public struct XcodeProject: Equatable, Sendable {
     }
 }
 
-public struct XcodeDestination: Identifiable, Equatable, Sendable {
-    public enum Kind: String, Sendable {
+public struct XcodeDestination: Codable, Identifiable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
         case device
         case simulator
     }

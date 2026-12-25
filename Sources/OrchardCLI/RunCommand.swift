@@ -40,6 +40,9 @@ struct RunCommand: AsyncParsableCommand {
     @Option(name: .long, help: .hidden)
     var runID: String?
 
+    @Option(name: .long, help: .hidden, transform: ResolvedRun.init(json:))
+    var resolvedRun: ResolvedRun?
+
     @Flag(name: .long, help: "Suppress app console output on stdout (still recorded to the run store).")
     var quiet = false
 
@@ -76,18 +79,23 @@ struct RunCommand: AsyncParsableCommand {
                     simulatorSelection: selection,
                     arguments: Array(CommandLine.arguments.dropFirst())
                 )
-                env.emitProgress("Delegated to Orchard: \(run.worktree.branchName) · \(run.scheme) · \(run.destination.displayName) · run \(run.id)")
+                let resolved = run.resolved
+                env.emitProgress("Delegated to Orchard: \(resolved.worktree.branchName) · \(resolved.scheme) · \(resolved.destination.displayName) · run \(run.id)")
                 env.emitResult(status: "delegated", exitCode: 0)
             } else {
-                try await env.performRun(
-                    branch: branch,
-                    scheme: scheme,
-                    destination: destination ?? "",
-                    kindFilter: kindFilter,
-                    timeout: timeout,
-                    simulatorSelection: selection,
-                    runID: runID
-                )
+                let resolved: ResolvedRun
+                if let resolvedRun {
+                    resolved = resolvedRun
+                } else {
+                    resolved = try await env.resolveRun(
+                        branch: branch,
+                        scheme: scheme,
+                        destination: destination ?? "",
+                        kindFilter: kindFilter,
+                        simulatorSelection: selection
+                    )
+                }
+                try await env.performRun(resolved, timeout: timeout, runID: runID)
             }
         } catch let error as SelectionError {
             env.emitError("\(error)")

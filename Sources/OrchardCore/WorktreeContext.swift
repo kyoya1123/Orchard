@@ -1,6 +1,6 @@
 import Foundation
 
-public struct WorktreeContext: Equatable, Sendable {
+public struct WorktreeContext: Codable, Equatable, Sendable {
     public let project: XcodeProject
     public let gitInfo: GitInfo?
 

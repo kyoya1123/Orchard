@@ -81,7 +81,7 @@ final class CLIEnvironment: @unchecked Sendable {
         destination: String,
         kindFilter: XcodeDestination.Kind?,
         simulatorSelection: SimulatorSelection? = nil
-    ) async throws -> (worktree: WorktreeContext, scheme: String, destination: XcodeDestination) {
+    ) async throws -> ResolvedRun {
         let worktrees = await worktrees()
         guard !worktrees.isEmpty else {
             throw SelectionError.notFound(kind: "branch", query: branch, available: [])
@@ -100,8 +100,8 @@ final class CLIEnvironment: @unchecked Sendable {
             let prepared = try await SimulatorBaseService().prepare(
                 name: SimulatorBaseService.simulatorName(forBranch: worktree.branchName),
                 selection: simulatorSelection, project: worktree.project, progress: { self.emitProgress($0) })
-            return (worktree, resolvedScheme, XcodeDestination(id: prepared.udid, name: prepared.name,
-                runtime: prepared.runtime, kind: .simulator))
+            return ResolvedRun(worktree: worktree, scheme: resolvedScheme, destination: XcodeDestination(
+                id: prepared.udid, name: prepared.name, runtime: prepared.runtime, kind: .simulator))
         }
 
         let destinationList: [XcodeDestination]
@@ -117,14 +117,14 @@ final class CLIEnvironment: @unchecked Sendable {
         ).get()
 
         let current = try await SimulatorBaseService().prepareManagedDestination(resolvedDestination, project: worktree.project)
-        return (worktree, resolvedScheme, current)
+        return ResolvedRun(worktree: worktree, scheme: resolvedScheme, destination: current)
     }
 
-    /// Resolves here first so selection errors and Simulator preparation are
-    /// reported to the caller, then hands the same arguments to an `orchard run`
-    /// in its own session so the run (and the attached console) outlives the
-    /// calling shell. Returns once the run's record exists, so `orchard runs <id>`
-    /// works immediately.
+    /// Resolves here so selection errors and Simulator preparation are reported
+    /// to the caller, then hands the same arguments and the result to an
+    /// `orchard run` in its own session so the run (and the attached console)
+    /// outlives the calling shell. Returns once the run's record exists, so
+    /// `orchard runs <id>` works immediately.
     func delegateRun(
         branch: String,
         scheme: String,
@@ -132,12 +132,13 @@ final class CLIEnvironment: @unchecked Sendable {
         kindFilter: XcodeDestination.Kind?,
         simulatorSelection: SimulatorSelection? = nil,
         arguments: [String]
-    ) async throws -> (id: String, worktree: WorktreeContext, scheme: String, destination: XcodeDestination) {
+    ) async throws -> (id: String, resolved: ResolvedRun) {
         let resolved = try await resolveRun(branch: branch, scheme: scheme, destination: destination, kindFilter: kindFilter,
                                           simulatorSelection: simulatorSelection)
 
         let id = UUID().uuidString
-        let pid = try Self.spawnDetached(arguments.filter { $0 != "--delegate" } + ["--quiet", "--run-id", id])
+        let pid = try Self.spawnDetached(arguments.filter { $0 != "--delegate" }
+            + ["--quiet", "--run-id", id, "--resolved-run", resolved.json()])
         let deadline = Date().addingTimeInterval(120)
         while RunStore.shared.loadAll().contains(where: { $0.id == id }) == false {
             var status: Int32 = 0
@@ -152,7 +153,7 @@ final class CLIEnvironment: @unchecked Sendable {
             }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        return (id, resolved.worktree, resolved.scheme, resolved.destination)
+        return (id, resolved)
     }
 
     private static func spawnDetached(_ arguments: [String]) throws -> pid_t {
@@ -182,17 +183,7 @@ final class CLIEnvironment: @unchecked Sendable {
 
     // MARK: - Run (attached; the default, recorded to the shared store)
 
-    func performRun(
-        branch: String,
-        scheme: String,
-        destination: String,
-        kindFilter: XcodeDestination.Kind?,
-        timeout: Int?,
-        simulatorSelection: SimulatorSelection? = nil,
-        runID: String? = nil
-    ) async throws {
-        let resolved = try await resolveRun(branch: branch, scheme: scheme, destination: destination, kindFilter: kindFilter,
-                                          simulatorSelection: simulatorSelection)
+    func performRun(_ resolved: ResolvedRun, timeout: Int?, runID: String? = nil) async throws {
         let worktree = resolved.worktree
         let resolvedScheme = resolved.scheme
         let resolvedDestination = resolved.destination
