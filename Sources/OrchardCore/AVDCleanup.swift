@@ -162,7 +162,8 @@ struct AVDCleanup: Sendable {
     /// ordinary marker file qualifies; links and unreadable markers are skipped.
     func marked() throws -> [Candidate] {
         guard FileManager.default.fileExists(atPath: toolchain.avdHome.path) else { return [] }
-        return try FileManager.default.contentsOfDirectory(at: toolchain.avdHome, includingPropertiesForKeys: nil)
+        // contentsOfDirectory(at:) fails on a symlink URL.
+        return try FileManager.default.contentsOfDirectory(at: toolchain.avdHome.resolvingSymlinksInPath(), includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "avd" }
             .compactMap { directory in
                 let name = directory.deletingPathExtension().lastPathComponent
