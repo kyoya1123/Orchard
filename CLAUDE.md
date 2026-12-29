@@ -19,6 +19,8 @@ Builds are handled by `BuildRunService`.
   - Build settings come from `xcslot xcodebuild <project args> -scheme <scheme> -destination <destination> -showBuildSettings -json` (no `--products-to`), run as the tracked process so `stop` reaches it; stdout goes to a temporary file, not the log. It may land in another slot than the build; only the path relative to `BUILD_DIR` is used.
   - The app is `XcodeBuildSettings.runnableApp(inProducts:scheme:launchTarget:)`: `TARGET_BUILD_DIR` re-rooted from `BUILD_DIR` into `<products>`. A single `.app` entry is used as is; with several, the entry whose `TARGET_NAME` is the scheme's Run target (`XcodeSchemeFile`, from the `.xcscheme` `LaunchAction`), or else the scheme name. No match is an error; the products directory is never scanned, because it keeps other configurations' leftovers.
   - Scheme listing (`XcodeService.schemes`) also goes through the slot: `xcodebuild -list` rejects `-derivedDataPath`, so it is `xcslot run -- /bin/sh -c 'xcodebuild … -clonedSourcePackagesDirPath "${XCSLOT_DERIVED_DATA:?}/SourcePackages" -list -json'` with the project path relative to the project root (`run` does not rewrite arguments).
+  - `CompilationCache.slotBuildSettings` adds the shared compilation cache on Xcode 27+ (`ORCHARD_COMPILATION_CACHE=0` disables). Compile commands run in the project directory even for package targets, and app targets read package headers from DerivedData, so both the source root and DerivedData must be prefix-mapped; missing either costs most hits. The plain build does not get these settings, because it shares DerivedData with Xcode and differing settings would make them rebuild each other's products.
+  - `orchard xcodebuild` (`XcodebuildPassthrough`) must pass exactly the settings of the xcslot build for the same reason: they share slots.
   - xcslot failures are never retried as a plain build; the error carries the last `xcslot:` lines from its stderr.
 - Build product lookup (plain build):
   - `xcodebuild ... -showBuildSettings -json`
@@ -77,6 +79,7 @@ Fallback scanning also checks `.worktrees` and `.claude/worktrees`.
   - `RunsCommand.swift` / `StopCommand.swift`: follow and stop runs through the run store.
   - `ListCommand.swift`: `list branches|schemes|destinations`.
   - `SimulatorCommand.swift`: `simulator base|ensure`.
+  - `XcodebuildCommand.swift`: `xcodebuild`, replacing itself with the caller's xcodebuild command in the slots.
   - `DeviceUseCommand.swift`: `device-use`, wrapping an external command in a device activity lease.
   - `CleanupCommand.swift`: `cleanup` and the hidden `cleanup-worker` (`--devices-only` drains `CleanupInvocation`).
   - `CLIEnvironment.swift`: fetching, delegation, build-log wiring, signal/timeout handling, NDJSON events, run records.

@@ -53,6 +53,10 @@ Scheme 一覧・ビルド・成果物確認で同じ依存フォルダを使い�
 
 `ORCHARD_XCSLOT=0`を設定すると通常の`xcodebuild`でビルドし、`ORCHARD_XCSLOT=/path/to/xcslot`で使用するバイナリを指定できます。スロット数はxcslotの`~/.config/xcslot/config.json`で設定します。xcslot自体が失敗した場合は、黙ってxcslotなしで再ビルドせず、そのエラーを報告します。
 
+Xcode 27以降では、スロットのビルド同士が`~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex`のコンパイルキャッシュ（上限20GB）も共有します。キャッシュのキーに絶対パスを含めないため、あるスロットでコンパイル済みのコードは、新しいスロットやしばらく使っていないスロットでも再利用されます。`ORCHARD_COMPILATION_CACHE=0`を設定すると、キャッシュなしでビルドします。コンパイル後のコードに入るソースのパスは`/^wt/...`になります（`/^wt`はリポジトリのルート）。XCTestの失敗箇所もこのパスで表示され、`#filePath`でファイルを開くテストではキャッシュを無効にする必要があります。デバッガーでは、ファイル名と行番号でのブレークポイントは通常どおり使えますが、LLDBでソースコードを表示するには`settings set target.source-map /^wt <リポジトリのルート>`を実行してください。
+
+ビルドだけを行う時は、`orchard xcodebuild -scheme <scheme> -destination <destination> build`のように、`xcodebuild`コマンドの前に`orchard`を付けます。`run`と同じスロットとキャッシュを使います。スロットはビルド設定が変わると全体をビルドし直すため、`xcslot xcodebuild`の直接実行とは混ぜないでください。xcslotがない場合は通常の`xcodebuild`を実行します。
+
 ## バックグラウンドでの整理
 
 ブランチ用Simulatorの準備時と、依存解決・ビルドの前後に不要な成果物を確認します。さらに`run`・`list`・`runs`・`simulator`を呼ぶたびに、既存の所有記録だけを使って端末（Simulatorと目印付きのAVD）を確認します。全体の整理が1時間以上完了していなければ、代わりに全体を整理します。整理はCPU優先度を下げた別プロセスで動かし、`simctl`・`adb`・`avdmanager`の呼び出しだけはutility QoSで実行して停止を防ぎます。同時要求はまとめ、整理中に届いた要求は1分後の検査で処理します。失敗した要求は`invocation-error.json`に記録して次回の呼び出しまで保留します。
@@ -136,6 +140,9 @@ orchard runs [--json]        # 記録されたすべての Run を一覧
 orchard runs <id> [--json]   # 特定の Run の詳細 + ログを表示
 orchard runs <id> --log      # その Run のログだけを出力
 orchard stop <id>            # Run を停止し、起動したアプリを終了
+
+# ビルドだけ（run と同じスロットとキャッシュを使用）
+orchard xcodebuild <xcodebuildの引数> ...
 
 # 端末
 orchard simulator ensure --name <name> [--device-type <type>] [--runtime <runtime>]

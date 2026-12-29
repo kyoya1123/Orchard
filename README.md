@@ -28,6 +28,10 @@ If `xcslot` is installed (`brew install ertembiyik/tap/xcslot`) and the project 
 
 Set `ORCHARD_XCSLOT=0` to build with plain `xcodebuild`, or `ORCHARD_XCSLOT=/path/to/xcslot` to pick a specific binary. The number of slots is configured in xcslot's `~/.config/xcslot/config.json`. If xcslot itself fails, Orchard reports its error instead of silently rebuilding without it.
 
+With Xcode 27 or later, slot builds also share a compilation cache in `~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex` (limited to 20 GB). Cache keys leave out absolute paths, so code already compiled in one slot is reused in every other slot, including a new or long-unused one. Set `ORCHARD_COMPILATION_CACHE=0` to build without it. Compiled code names sources as `/^wt/...`, where `/^wt` is the repository root. XCTest failures are reported with that path, and tests that open files through `#filePath` need the cache turned off. In a debugger, breakpoints by file name and line work as usual, but for LLDB to show source code, run `settings set target.source-map /^wt <repository root>`.
+
+To only build, put `orchard` in front of your own `xcodebuild` command, for example `orchard xcodebuild -scheme <scheme> -destination <destination> build`. It uses the same slots and cache as `run`. Avoid mixing it with a bare `xcslot xcodebuild`: a slot rebuilds everything when its build settings change. Without xcslot it runs plain `xcodebuild`.
+
 ## Empty Simulator bases
 
 `orchard run --branch <branch> --scheme <scheme> --branch-simulator` prepares a branch Simulator automatically. Orchard checks the selected Xcode's installed, available iOS runtimes on each request, chooses the newest compatible iPhone hardware generation (preferring Pro within a generation), and reuses an exact matching branch Simulator or clones a base with `simctl clone`. It does not download runtimes. Explicit `--device-type` and `--runtime` values override automatic selection. Existing `--destination` runs are unchanged.
@@ -151,6 +155,9 @@ orchard runs [--json]        # list every recorded run
 orchard runs <id> [--json]   # show one run's detail + log
 orchard runs <id> --log      # print only that run's log
 orchard stop <id>            # stop the run and terminate the launched app
+
+# Build only, in the same slots and cache as run
+orchard xcodebuild <xcodebuild arguments> ...
 
 # Devices
 orchard simulator ensure --name <name> [--device-type <type>] [--runtime <runtime>]

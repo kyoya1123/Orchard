@@ -63,11 +63,13 @@ struct XcslotBuilder: Sendable {
     func arguments(
         project: XcodeProject,
         scheme: String,
-        destination: XcodeDestination
+        destination: XcodeDestination,
+        buildSettings: [String] = []
     ) -> [String] {
         ["xcodebuild", "--products-to", productsDirectory(for: destination).path]
             + project.xcodebuildArguments
-            + ["-scheme", scheme, "-destination", destination.xcodebuildDestination, "build"]
+            + ["-scheme", scheme, "-destination", destination.xcodebuildDestination]
+            + buildSettings + ["build"]
     }
 
     /// The worktree itself never gets the packages resolved, so the settings come

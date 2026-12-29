@@ -112,7 +112,11 @@ public final class BuildRunService: @unchecked Sendable {
         try throwIfStopped()
         progress("Building")
         xcslot.pruneStaleProducts(keeping: destination)
-        let arguments = xcslot.arguments(project: project, scheme: scheme, destination: destination)
+        let arguments = xcslot.arguments(
+            project: project, scheme: scheme, destination: destination,
+            buildSettings: await CompilationCache.slotBuildSettings()
+        )
+        try throwIfStopped()
         commandLog("$ xcslot \(arguments.joined(separator: " "))\n")
         do {
             try await runStreamingCapturingFailure(
