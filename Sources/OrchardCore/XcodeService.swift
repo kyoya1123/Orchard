@@ -4,21 +4,17 @@ public struct XcodeService: Sendable {
     public init() {}
 
     public func schemes(project: XcodeProject) async throws -> [String] {
-        let output: String
-        if let xcslot = await XcslotBuilder.forProject(project) {
-            output = try await ProcessRunner.run(
-                executableURL: xcslot.executableURL,
-                arguments: xcslot.listArguments(project: project),
+        let derivedData = await BuildSession.managedOwner(of: project)
+            .map { ManagedDerivedData.directory(forProjectPath: $0.projectPath) }
+        // `-list` rejects `-derivedDataPath` and leaves a log directory per worktree
+        // in the standard root, without the `info.plist` the collector needs.
+        let location = derivedData.map { ["-IDECustomDerivedDataLocation=\($0.path)"] } ?? []
+        let output = try await SourcePackageCache(managedDerivedData: derivedData).withCache(project: project) { packageArguments in
+            try await ProcessRunner.run(
+                executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
+                arguments: project.xcodebuildArguments + packageArguments + location + ["-list", "-json"],
                 currentDirectoryURL: project.rootURL
             )
-        } else {
-            output = try await SourcePackageCache().withCache(project: project) { packageArguments in
-                try await ProcessRunner.run(
-                    executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
-                    arguments: project.xcodebuildArguments + packageArguments + ["-list", "-json"],
-                    currentDirectoryURL: project.rootURL
-                )
-            }
         }
 
         let data = Data(output.utf8)
@@ -59,27 +55,6 @@ public struct XcodeService: Sendable {
 
                 return $0.name < $1.name
             }
-    }
-
-    // The caller owns the cache lease; do not acquire it again during build/run.
-    func buildSettings(
-        project: XcodeProject,
-        scheme: String,
-        destination: XcodeDestination,
-        packageArguments: [String]
-    ) async throws -> XcodeBuildSettings {
-        let output = try await ProcessRunner.run(
-            executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
-            arguments: project.xcodebuildArguments + packageArguments + [
-                "-scheme", scheme,
-                "-destination", destination.xcodebuildDestination,
-                "-showBuildSettings",
-                "-json"
-            ],
-            currentDirectoryURL: project.rootURL
-        )
-
-        return try XcodeBuildSettings(json: Data(output.utf8))
     }
 }
 

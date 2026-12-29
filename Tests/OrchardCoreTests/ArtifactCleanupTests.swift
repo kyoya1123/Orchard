@@ -68,6 +68,30 @@ final class ArtifactCleanupTests: XCTestCase, @unchecked Sendable {
         return path
     }
 
+    func testManagedDerivedDataBeyondTheLimitIsRemovedOldestFirst() async throws {
+        let f = try fixture()
+        var directories: [URL] = []
+        for index in 0...ManagedDerivedData.limit {
+            let project = f.owner.worktreePath + "/App\(index).xcodeproj"
+            let owner = ArtifactOwner(projectPath: project, worktreePath: f.owner.worktreePath, repositoryPath: f.owner.repositoryPath)
+            try f.store.write(ArtifactProject(owner: owner, lastUsedAt: 0), to: f.store.projectURL(project))
+            let directory = try cache(f, name: ManagedDerivedData.name(forProjectPath: project), age: 7200 + Double(index))
+            // xcodebuild does not always write it, and ownership must not depend on it.
+            try FileManager.default.removeItem(at: directory.appendingPathComponent("info.plist"))
+            try FileManager.default.setAttributes([.modificationDate: clock.addingTimeInterval(-7200 - Double(index))], ofItemAtPath: directory.path)
+            directories.append(directory)
+        }
+        let standard = try cache(f, age: 86400)
+
+        let report = await f.worker.run(apply: true, discover: false)
+
+        XCTAssertNil(report.error)
+        XCTAssertEqual(directories.map { FileManager.default.fileExists(atPath: $0.path) },
+                       Array(repeating: true, count: ManagedDerivedData.limit) + [false])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: standard.path))
+        XCTAssertEqual(report.actions.filter { $0.outcome == "removed" }.map(\.reason), ["over-limit"])
+    }
+
     func testBootedOrphanIsWindowClosedStoppedAndRemovedWhenWorktreeIsMissing() async throws {
         let closed = ClosedWindows()
         let f = try fixture(existing: false, closeWindow: { name, runtime, _, unique in await closed.add("\(name)|\(runtime)|\(unique)") })

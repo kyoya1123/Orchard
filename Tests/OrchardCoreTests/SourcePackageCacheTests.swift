@@ -285,6 +285,22 @@ final class SourcePackageCacheTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try String(contentsOf: fixture.packages.appendingPathComponent("checkouts/package/Source.swift"), encoding: .utf8), "let value = 1\n")
     }
 
+    func testManagedDerivedDataKeepsItsPackagesWhereBuildScriptsLook() async throws {
+        let root = try temporaryDirectory()
+        let fixture = try await fixture(at: root)
+        let project = root.appendingPathComponent("App.xcodeproj")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        _ = try await git(["init", "-q"], at: root)
+        try write(String(decoding: fixture.resolved, as: UTF8.self),
+                  at: project.appendingPathComponent("project.xcworkspace/xcshareddata/swiftpm/Package.resolved"))
+        let derivedData = root.appendingPathComponent("Orchard-App")
+        let cache = SourcePackageCache(root: root.appendingPathComponent("cache"), derivedDataRoot: root, managedDerivedData: derivedData)
+
+        let context = try await cache.context(for: XcodeProject(rootURL: root, fileURL: project, kind: .project))
+
+        XCTAssertEqual(context?.packages.path, derivedData.path + "/SourcePackages")
+    }
+
     func testFailedOperationIsNotRetriedOrPublished() async throws {
         let root = try temporaryDirectory()
         let fixture = try await fixture(at: root)

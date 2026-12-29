@@ -9,22 +9,18 @@ Orchard is a command-line tool. It is intentionally repository-agnostic: usage a
 Builds are handled by `BuildRunService`.
 
 - Build:
-  - `xcodebuild <project args> -scheme <scheme> -destination <destination> build`
-  - Orchard intentionally does not pass `-derivedDataPath`.
-  - This lets `xcodebuild` use the standard Xcode DerivedData location, so it can share cache behavior with normal Xcode builds.
-- xcslot build (`XcslotBuilder`): used instead of the plain build when an `xcslot` executable is found (`ORCHARD_XCSLOT=0` disables; an absolute path selects one; otherwise `PATH`, then `/opt/homebrew/bin` and `/usr/local/bin`) and the project root is inside a git work tree.
-  - `xcslot xcodebuild --products-to <products> <project args> -scheme <scheme> -destination <destination> build`, run from the project root through the same streaming runner, so `stop`/SIGTERM reach xcslot, which forwards them to xcodebuild.
-  - `<products>` is `~/Library/Caches/Orchard/Products-v1/<key of destination id>`: xcslot copies the build's `Build/Products` there, because slot products are only valid until the slot's next build. Keyed by destination because one run per destination is enforced. Each xcslot build first removes other destinations' directories unused for seven days. Device cleanup also removes directories whose destination is neither an existing Simulator nor a live run.
-  - The `-derivedDataPath` is then xcslot's slot, not Orchard's; Orchard itself still never passes it. No `-clonedSourcePackagesDirPath` is passed for this build (the slot keeps its own warm SourcePackages), and `SourcePackageCache` is not used at all on the xcslot path: the worktree never resolves packages.
-  - Build settings come from `xcslot xcodebuild <project args> -scheme <scheme> -destination <destination> -showBuildSettings -json` (no `--products-to`), run as the tracked process so `stop` reaches it; stdout goes to a temporary file, not the log. It may land in another slot than the build; only the path relative to `BUILD_DIR` is used.
-  - The app is `XcodeBuildSettings.runnableApp(inProducts:scheme:launchTarget:)`: `TARGET_BUILD_DIR` re-rooted from `BUILD_DIR` into `<products>`. A single `.app` entry is used as is; with several, the entry whose `TARGET_NAME` is the scheme's Run target (`XcodeSchemeFile`, from the `.xcscheme` `LaunchAction`), or else the scheme name. No match is an error; the products directory is never scanned, because it keeps other configurations' leftovers.
-  - Scheme listing (`XcodeService.schemes`) also goes through the slot: `xcodebuild -list` rejects `-derivedDataPath`, so it is `xcslot run -- /bin/sh -c 'xcodebuild … -clonedSourcePackagesDirPath "${XCSLOT_DERIVED_DATA:?}/SourcePackages" -list -json'` with the project path relative to the project root (`run` does not rewrite arguments).
-  - `CompilationCache.slotBuildSettings` adds the shared compilation cache on Xcode 27+ (`ORCHARD_COMPILATION_CACHE=0` disables). Compile commands run in the project directory even for package targets, and app targets read package headers from DerivedData, so both the source root and DerivedData must be prefix-mapped; missing either costs most hits. The plain build does not get these settings, because it shares DerivedData with Xcode and differing settings would make them rebuild each other's products.
-  - `orchard xcodebuild` (`XcodebuildPassthrough`) must pass exactly the settings of the xcslot build for the same reason: they share slots.
-  - xcslot failures are never retried as a plain build; the error carries the last `xcslot:` lines from its stderr.
-- Build product lookup (plain build):
-  - `xcodebuild ... -showBuildSettings -json`
-  - `XcodeBuildSettings.firstRunnableApp` finds the first `.app` with a bundle identifier.
+  - `xcodebuild <project args> <location args> -scheme <scheme> -destination <destination> <settings> build`. `BuildSession` produces the location arguments and settings for both `orchard run` and `orchard xcodebuild` (`XcodebuildPassthrough`); any difference between the two rebuilds everything in the DerivedData they share.
+  - Managed builds (Xcode 27+, inside a git work tree, `ORCHARD_COMPILATION_CACHE` not `0`) pass `-derivedDataPath <DerivedData>/Orchard-<project>-<key>` (`ManagedDerivedData`) and the shared compilation cache settings (`CompilationCache`). The directory is separate because Xcode builds the standard one with other settings, and inside the standard root because that may be a symlink to another volume. Its real path is passed, since compilers report real paths.
+  - Packages stay in the managed DerivedData's `SourcePackages`. Build scripts find them as `${BUILD_DIR%/Build/*}/SourcePackages`, and one that regenerates committed files from there silently empties them when it finds nothing.
+  - The worktree root and DerivedData must both be prefix-mapped: compile commands run in the project directory even for package targets, and app targets read package headers from DerivedData. Missing either costs most hits. Check with `COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES`: a second worktree at the same commit should have no misses.
+  - Every other build is a plain one: no `-derivedDataPath` and no cache settings, so it shares DerivedData with Xcode.
+  - Locks, in this order: the managed DerivedData (`derived-data-<key>.lock`), the project's packages (`SourcePackageCache`), then a machine-wide build permit (`BuildPermits`, one per four cores, `ORCHARD_BUILD_LIMIT`). They cover the build and the product lookup, not installation or the console.
+  - `orchard xcodebuild` stays the parent of xcodebuild and forwards signals. It must not `exec`: a lock inherited by a process that outlives the build would never be released.
+  - A failed managed build's error names `<DerivedData>/Logs/orchard-build.log`, because a delegated run records no build output. Repository scripts parse `log: <path>.log` from it.
+- Build product lookup:
+  - `xcodebuild ... -showBuildSettings -json` with the build's location arguments, run as the tracked process so `stop` reaches it; stdout goes to a temporary file, not the log.
+  - `XcodeBuildSettings.runnableApp(scheme:launchTarget:)`: a single `.app` entry is used as is; with several, the entry whose `TARGET_NAME` is the scheme's Run target (`XcodeSchemeFile`, from the `.xcscheme` `LaunchAction`), or else the scheme name. No match is an error.
+  - `BuildProducts` clones the app to `~/Library/Caches/Orchard/Products-v1/<key of destination id>` before the locks are released, because the worktree's next build may replace it during installation. Keyed by destination because one run per destination is enforced. Each build first removes other destinations' directories unused for seven days. Device cleanup also removes directories whose destination is neither an existing Simulator nor a live run.
 - Simulator install/launch:
   - `xcrun simctl boot <udid>`
   - `xcrun simctl install <udid> <app>`
@@ -79,7 +75,7 @@ Fallback scanning also checks `.worktrees` and `.claude/worktrees`.
   - `RunsCommand.swift` / `StopCommand.swift`: follow and stop runs through the run store.
   - `ListCommand.swift`: `list branches|schemes|destinations`.
   - `SimulatorCommand.swift`: `simulator base|ensure`.
-  - `XcodebuildCommand.swift`: `xcodebuild`, replacing itself with the caller's xcodebuild command in the slots.
+  - `XcodebuildCommand.swift`: `xcodebuild`, running the caller's xcodebuild command with `run`'s location and settings.
   - `DeviceUseCommand.swift`: `device-use`, wrapping an external command in a device activity lease.
   - `CleanupCommand.swift`: `cleanup` and the hidden `cleanup-worker` (`--devices-only` drains `CleanupInvocation`).
   - `CLIEnvironment.swift`: fetching, delegation, build-log wiring, signal/timeout handling, NDJSON events, run records.
@@ -90,13 +86,13 @@ Fallback scanning also checks `.worktrees` and `.claude/worktrees`.
 - `Sources/OrchardCore/GitService.swift`
   - Git root/branch/worktree calls.
 - `Sources/OrchardCore/XcodeService.swift`
-  - Schemes, destinations, build settings.
+  - Schemes and destinations.
 - `Sources/OrchardCore/SourcePackageCache.swift`
-  - APFS-cloned SPM templates, per-project process locks, path rebasing, and bounded immutable snapshots. On the plain (non-xcslot) path, `schemes`, build and buildSettings must keep the same package arguments. The lease ends before app launch/console attachment. Cleanup also prunes templates unused for 30 days (template mtime is last use) and repository caches left empty.
+  - APFS-cloned SPM templates, per-project process locks, path rebasing, and bounded immutable snapshots. `schemes`, build and buildSettings must keep the same package arguments. The lease ends before app launch/console attachment. Cleanup also prunes templates unused for 30 days (template mtime is last use) and repository caches left empty.
 - `Sources/OrchardCore/BuildRunService.swift`
   - Build/install/launch/stop implementation.
-- `Sources/OrchardCore/XcslotBuilder.swift`
-  - xcslot lookup, `--products-to` directory and argv for the optional xcslot build, build settings and scheme listing.
+- `Sources/OrchardCore/BuildSession.swift`, `ManagedDerivedData.swift`, `CompilationCache.swift`, `BuildPermits.swift`, `BuildProducts.swift`
+  - Where and with which settings a project is built, the locks around a build, and the installed copy of the app.
 - `Sources/OrchardCore/XcodeSchemeFile.swift`
   - Reads a scheme's Run target from its `.xcscheme`, to pick the app when the build settings list several.
 - `Sources/OrchardCore/DeviceLockDetector.swift`
@@ -134,7 +130,7 @@ Versions follow SemVer, still `0.x` (breaking CLI or JSON output changes bump th
 ## Notes For Future Agents
 
 - Keep Orchard generic. Do not add repository-specific assumptions.
-- If changing build performance behavior, remember that omitting `-derivedDataPath` is intentional to share standard Xcode DerivedData.
+- If changing build performance behavior, keep `orchard run` and `orchard xcodebuild` on the same `BuildSession` arguments.
 - After changes, run `swift test`, then `Scripts/install.sh`.
 
 ## Simulator base ownership
@@ -160,5 +156,6 @@ Versions follow SemVer, still `0.x` (breaking CLI or JSON output changes bump th
 - `AVDCleanup` deletes only AVDs whose directory contains an `orchard-owner.json` marker written by the tool that created them, when the marked worktree is missing (stop and delete), or when the marker's `branch` is no longer checked out there, including a detached HEAD outside a rebase/bisect/cherry-pick/revert (stop and delete). Like Simulators, a Shutdown AVD is also deleted when its marked branch is merged into the cached `origin/HEAD` (`merged`: a clean linked worktree root on that branch, which is not the default branch, whose HEAD is an ancestor of it or `contentMerged` into it) and the marker's `lastUsedAt` is over an hour old (tools mark before launching, and a fresh worktree counts as merged), or when its last use is over a day old. A Booted one is stopped and deleted for a merge only when its own commits reached the base off the first-parent line and it was unused for an hour, because Orchard has no run records for emulators. Last use is the marker's `lastUsedAt` or the newest mtime among the `.avd` directory's entries (the emulator writes its images until shutdown); without `lastUsedAt` age never applies. Orchard never creates, launches or adopts AVDs, and never infers AVD ownership from names, launch parameters or launch directories. Markers without `branch` only get the missing-worktree and age rules.
 - `cleanup-worker` is a hidden CLI entry point spawned independently at utility QoS, without nice. Background QoS or nice 20 starved it under heavy load while it held its exclusive locks. Do not set a process-wide I/O throttle: it is inherited by the commands cleanup waits on (simctl, ADB, avdmanager, git, ps, lsof), which all run at utility QoS because background QoS made each take seconds under load and makes their bounded IPC time out. Its exclusive worker lock prevents overlaps; per-project/device exclusive try-locks skip active operations. DerivedData is moved aside under the lock before slow deletion.
 - `run`, `list`, `runs` and `simulator` call `BackgroundCleanup.request()` from `OrchardCLI.main()`: a durable `CleanupInvocation` request plus a `cleanup-worker --devices-only` pass over recorded Simulators and marked AVDs without repository discovery. Help and `cleanup` never schedule an apply pass. Activity begin/finish still schedules the full collection. `BackgroundCleanup` spawns on the caller's thread (no background-QoS hop, which stalled every command for seconds under load) and skips the spawn while the worker lock (`--devices-only`, probed after enqueue) or `cleanup.lock` (full) is held. That skip loses the full collection, so the drain runs one itself when `full-pass.json` is over an hour old (`fullPassIsDue`), and it waits `passInterval` between passes: a caller polling `orchard runs` otherwise keeps `cleanup.lock` held permanently.
+- A managed DerivedData is matched to its owner by its name, not by `info.plist`, which xcodebuild does not always write. Beyond the age and missing-worktree rules, all but the `ManagedDerivedData.limit` most recently used are removed (`over-limit`), except those used within `managedDerivedDataGrace`. A running `xcodebuild` elsewhere does not defer it: agents keep one running most of the time, and only Orchard builds in it, under a lease.
 - The DerivedData root and the AVD home may be symlinks (for example to an external volume). Resolve them before enumerating: `contentsOfDirectory(at:)` fails on a symlink URL. Symlinks inside it are still skipped.
 - Test cleanup with injected paths and simulated commands.

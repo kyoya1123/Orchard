@@ -1,13 +1,12 @@
 import Foundation
 
-/// Build settings that let every slot and repository share compiler results
+/// Build settings that let every worktree and repository share compiler results
 /// through one content-addressed store. Prefix mapping keeps absolute paths out
-/// of the cache keys, so a file compiled in one slot is a hit in another.
+/// of the cache keys, so a file compiled in one worktree is a hit in another.
 enum CompilationCache {
     /// Xcode's own default for builds in the standard DerivedData location, so
     /// plain `xcodebuild` builds with caching enabled share the same store.
-    static let defaultStore = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Developer/Xcode/DerivedData/CompilationCache.noindex")
+    static let defaultStore = ManagedDerivedData.standardRoot.appendingPathComponent("CompilationCache.noindex")
 
     /// Without a limit the store grows with every branch built.
     static let sizeLimit = "20G"
@@ -16,27 +15,26 @@ enum CompilationCache {
     // them would store results that no other directory can reuse.
     static let minimumXcodeVersion = 27
 
-    static func slotBuildSettings(
+    static func isAvailable(
         environment: [String: String] = ProcessInfo.processInfo.environment
-    ) async -> [String] {
-        guard isEnabled(environment: environment),
+    ) async -> Bool {
+        guard environment["ORCHARD_COMPILATION_CACHE"] != "0",
               let version = try? await ProcessRunner.run(
                   executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
                   arguments: ["-version"], currentDirectoryURL: nil
-              ) else { return [] }
-        return slotBuildSettings(xcodeVersion: version, store: defaultStore)
+              ) else { return false }
+        return supports(xcodeVersion: version)
     }
 
-    static func isEnabled(environment: [String: String]) -> Bool {
-        environment["ORCHARD_COMPILATION_CACHE"] != "0"
+    static func supports(xcodeVersion: String) -> Bool {
+        majorVersion(of: xcodeVersion).map { $0 >= minimumXcodeVersion } ?? false
     }
 
-    static func slotBuildSettings(xcodeVersion: String, store: URL) -> [String] {
-        guard let major = majorVersion(of: xcodeVersion), major >= minimumXcodeVersion else { return [] }
-        // The slot is only known once xcslot picks it, and its root may be a
-        // symlink while compilers see real paths. DERIVED_DATA_DIR is already
-        // resolved, and xcslot keeps the sources next to it in `src`.
-        let mappings = "$(DERIVED_DATA_DIR)=/^dd $(DERIVED_DATA_DIR:dir:standardizepath)/src=/^wt"
+    /// Compile commands name files in the worktree and in DerivedData (packages,
+    /// generated headers and module maps). Leaving either unmapped makes every
+    /// file that sees it a miss in other worktrees.
+    static func buildSettings(worktree: String, derivedData: String, store: URL = defaultStore) -> [String] {
+        let mappings = [escaped("\(derivedData)=/^dd"), escaped("\(worktree)=/^wt")].joined(separator: " ")
         return [
             "COMPILATION_CACHE_ENABLE_CACHING=YES",
             "COMPILATION_CACHE_CAS_PATH=\(store.path)",
@@ -48,6 +46,11 @@ enum CompilationCache {
                 "\(compiler)_OTHER_PREFIX_MAPPINGS=\(mappings)"
             ]
         }
+    }
+
+    /// Build setting lists split on spaces and honor backslash escapes.
+    private static func escaped(_ value: String) -> String {
+        value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: " ", with: "\\ ")
     }
 
     /// The first line of `xcodebuild -version` is `Xcode <version>`.

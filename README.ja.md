@@ -11,7 +11,7 @@ git worktree ベースのワークフローを前提に設計されています�
 - **worktree の自動検出** — 自動登録したリポジトリと、任意で追加したディレクトリからworktree（`git worktree list`）を探索し、それぞれに最も近い `.xcworkspace` / `.xcodeproj` を見つけます。複数ブランチを切り替えなしで同時に動かせます。
 - **シミュレーターと実機** — 実行先はあいまいマッチで指定でき、空のbaseから複製したブランチ用Simulatorも使えます。
 - **実行(Run)管理** — `run --delegate` はすぐに戻り、バックグラウンドのプロセスがアプリのコンソールに接続し続けます。`runs` で状態を追い、`stop` で終了します。同じ実行先で新しい Run を開始すると前の Run が置き換わります(Xcode の Run ボタンと同じ挙動)。
-- **Xcode とビルドキャッシュを共有** — ビルドは標準の DerivedData を使う `xcodebuild` で実行されるため、Orchard と Xcode が互いのビルド成果物を再利用できます（xcslot がある場合は[専用スロット](#xcslotによるビルドの高速化)を使います）。
+- **共有コンパイルキャッシュ** — Xcode 27 以降では、複数の worktree を並列にビルドでき、[コンパイル済みのコードを互いに再利用](#worktreeをまたいだビルドの高速化)します。
 - **エージェント向けの出力** — あいまいマッチ、安定した終了コード、NDJSON 出力を備えています。
 
 ## 空のSimulator base
@@ -41,30 +41,30 @@ orchard run --branch feature/example --scheme MyScheme --branch-simulator --dele
 
 ## Swift Package の容量対策
 
-既存の `DerivedData/SourcePackages` があれば、その場所を引き続き使用します。新しい worktree には `~/Library/Caches/Orchard/SourcePackages-v1/` 配下に専用の依存フォルダを作り、APFS の Copy-on-Write でテンプレートから複製します。テンプレートは Git リポジトリ・`Package.resolved`・選択中の Xcode ごとに識別し、リポジトリごとに最大3世代を保持します。各 worktree の変更は独立しています。
+[共有コンパイルキャッシュ](#worktreeをまたいだビルドの高速化)を使う場合、パッケージは worktree 専用の DerivedData 内の `SourcePackages` に置き、`~/Library/Developer/Xcode/DerivedData/OrchardSourcePackages.noindex` のテンプレートから APFS の Copy-on-Write で複製します。使わない場合、既存の `DerivedData/SourcePackages` があれば、その場所を引き続き使用します。なければ、新しい worktree 用の依存フォルダとテンプレートを `~/Library/Caches/Orchard/SourcePackages-v1/` 配下に作ります。テンプレートは Git リポジトリ・`Package.resolved`・選択中の Xcode ごとに識別し、リポジトリごとに最大3世代を保持します。各 worktree の変更は独立しています。
 
-Scheme 一覧・ビルド・成果物確認で同じ依存フォルダを使います。同じプロジェクトへのコマンドは、プロセスをまたいで成果物確認まで順番に実行し、別 worktree の並列ビルドは維持します。標準の DerivedData のビルド先は変わりません。依存解決・ビルドが成功し、固定された Git checkout が未変更で、バイナリの参照先も複製内に収まる場合だけテンプレートを公開します。ローカル・Registry パッケージや未対応の lockfile 形式では通常の Xcode の動作を使います。clone が失敗した場合も通常の依存解決へ戻り、通常コピーによる容量消費は行いません。
+Scheme 一覧・ビルド・成果物確認で同じ依存フォルダを使います。同じプロジェクトへのコマンドは、プロセスをまたいで成果物確認まで順番に実行し、別 worktree の並列ビルドは維持します。依存解決・ビルドが成功し、固定された Git checkout が未変更で、バイナリの参照先も複製内に収まる場合だけテンプレートを公開します。ローカル・Registry パッケージや未対応の lockfile 形式では通常の Xcode の動作を使います。clone が失敗した場合も通常の依存解決へ戻り、通常コピーによる容量消費は行いません。
 
 新しい worktree での容量増加を抑える機能です。既存の Build 成果物や Simulator データは削減しません。このSPM共有処理は既存の依存フォルダや worktree ごとの編集内容を削除しません。別のバックグラウンド整理処理は期限切れのDerivedDataを削除しますが、変更されたパッケージcheckoutは保護します。無効化する場合は `ORCHARD_SPM_CACHE=0` を設定して Orchard を実行してください。ビルド停止後に `templates/` 配下を削除すると不要なテンプレートを回収できます。`worktrees/` 配下には編集内容が残る可能性があるため、削除前に確認が必要です。
 
-## xcslotによるビルドの高速化
+## worktreeをまたいだビルドの高速化
 
-`xcslot`がインストール済み（`brew install ertembiyik/tap/xcslot`）で、プロジェクトがgit worktree内にある場合、Orchardは自動的にxcslot経由でビルドします。xcslotはworktreeをリポジトリごとの少数の固定スロットへミラーし、スロットのDerivedDataを使い回します。そのため、新しいworktreeの初回ビルドも差分ビルドになり、DerivedDataがworktreeの数だけ増えることもなくなります。Orchardはビルド成果物のコピーからアプリをインストールします。コピーは`~/Library/Caches/Orchard/Products-v1/`配下にdestinationごとに1つ作り、7日間使われていない他のdestinationの分は削除します。Swift Packageはスロット内でだけ解決します。ビルド、scheme一覧、ビルド成果物の特定をすべてスロットで行うため、上記の共有パッケージディレクトリは使いません。
+Xcode 27以降では、gitリポジトリのworktreeごとに`~/Library/Developer/Xcode/DerivedData`内へ専用の`Orchard-<プロジェクト名>-<ハッシュ>`を作り、同じ場所の`CompilationCache.noindex`にあるコンパイルキャッシュ（上限20GB）を全worktreeで共有します。キャッシュのキーに絶対パスを含めないため、あるworktreeでコンパイル済みのコードは、新しいworktreeを含むほかのworktreeでも再利用されます。Xcodeがそのプロジェクトに使うDerivedDataには触れません。`Orchard-`のディレクトリは最近使った10個だけを残し、それ以外は[整理処理](#バックグラウンドでの整理)で削除します。`ORCHARD_COMPILATION_CACHE=0`を設定すると、Xcode 26以前と同じく、キャッシュを使わずにXcodeのDerivedDataでビルドします。
 
-`ORCHARD_XCSLOT=0`を設定すると通常の`xcodebuild`でビルドし、`ORCHARD_XCSLOT=/path/to/xcslot`で使用するバイナリを指定できます。スロット数はxcslotの`~/.config/xcslot/config.json`で設定します。xcslot自体が失敗した場合は、黙ってxcslotなしで再ビルドせず、そのエラーを報告します。
+コンパイル後のコードに入るソースのパスは`/^wt/...`になります（`/^wt`はリポジトリのルート）。XCTestの失敗箇所もこのパスで表示され、`#filePath`でファイルを開くテストではキャッシュを無効にする必要があります。デバッガーでは、ファイル名と行番号でのブレークポイントは通常どおり使えますが、LLDBでソースコードを表示するには`settings set target.source-map /^wt <リポジトリのルート>`を実行してください。
 
-Xcode 27以降では、スロットのビルド同士が`~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex`のコンパイルキャッシュ（上限20GB）も共有します。キャッシュのキーに絶対パスを含めないため、あるスロットでコンパイル済みのコードは、新しいスロットやしばらく使っていないスロットでも再利用されます。`ORCHARD_COMPILATION_CACHE=0`を設定すると、キャッシュなしでビルドします。コンパイル後のコードに入るソースのパスは`/^wt/...`になります（`/^wt`はリポジトリのルート）。XCTestの失敗箇所もこのパスで表示され、`#filePath`でファイルを開くテストではキャッシュを無効にする必要があります。デバッガーでは、ファイル名と行番号でのブレークポイントは通常どおり使えますが、LLDBでソースコードを表示するには`settings set target.source-map /^wt <リポジトリのルート>`を実行してください。
+ビルドだけを行う時は、`orchard xcodebuild -scheme <scheme> -destination <destination> build`のように、`xcodebuild`コマンドの前に`orchard`を付けます。`run`と同じDerivedDataとキャッシュを使います。`-derivedDataPath`か`-clonedSourcePackagesDirPath`を自分で指定した場合は、その指定のまま、キャッシュなしで実行します。
 
-ビルドだけを行う時は、`orchard xcodebuild -scheme <scheme> -destination <destination> build`のように、`xcodebuild`コマンドの前に`orchard`を付けます。`run`と同じスロットとキャッシュを使います。スロットはビルド設定が変わると全体をビルドし直すため、`xcslot xcodebuild`の直接実行とは混ぜないでください。xcslotがない場合は通常の`xcodebuild`を実行します。
+同じworktreeのビルドは1つずつ実行します。別のworktreeとは、CPUの4コアにつき1つまで同時にビルドし、それを超えた分は待ちます。上限は`ORCHARD_BUILD_LIMIT`で変えられます。`run`のビルドが失敗した時は、ビルド出力の全文を保存したログのパスをエラーに表示します。
 
 ## バックグラウンドでの整理
 
 ブランチ用Simulatorの準備時と、依存解決・ビルドの前後に不要な成果物を確認します。さらに`run`・`list`・`runs`・`simulator`を呼ぶたびに、既存の所有記録だけを使って端末（Simulatorと目印付きのAVD）を確認します。全体の整理が1時間以上完了していなければ、代わりに全体を整理します。整理はCPU優先度を下げた別プロセスで動かし、`simctl`・`adb`・`avdmanager`の呼び出しだけはutility QoSで実行して停止を防ぎます。同時要求はまとめ、整理中に届いた要求は1分後の検査で処理します。失敗した要求は`invocation-error.json`に記録して次回の呼び出しまで保留します。
 
-- 対応するworktreeのディレクトリが存在しないSimulator・DerivedDataを削除対象にします。所有するworktreeがすべて別ブランチに切り替わっている停止中のSimulator（フォルダの使い回し）も、経過時間によらず削除対象にします。worktreeが残っている場合、DerivedDataは最終利用から**7日間**、停止中のSimulatorは**1日**を超えたもの、またはキャッシュ済みの既定ブランチへマージ済みと確認できたものが対象です。squash・rebaseでのマージも、ブランチの変更をすでに含むコミットが既定ブランチにあれば（そのコミットへHEADをマージしても何も変わらなければ）マージ済みとみなします。マージ後にブランチへコミットが足された場合や、マージが既定ブランチの300コミットより前の場合は認識しません。一覧の再検出では利用日時を更新しません。
+- 対応するworktreeのディレクトリが存在しないSimulator・DerivedDataを削除対象にします。所有するworktreeがすべて別ブランチに切り替わっている停止中のSimulator（フォルダの使い回し）も、経過時間によらず削除対象にします。worktreeが残っている場合、DerivedDataは最終利用から**7日間**、停止中のSimulatorは**1日**を超えたもの、またはキャッシュ済みの既定ブランチへマージ済みと確認できたものが対象です。squash・rebaseでのマージも、ブランチの変更をすでに含むコミットが既定ブランチにあれば（そのコミットへHEADをマージしても何も変わらなければ）マージ済みとみなします。マージ後にブランチへコミットが足された場合や、マージが既定ブランチの300コミットより前の場合は認識しません。一覧の再検出では利用日時を更新しません。`Orchard-`で始まるDerivedDataは、最近使った10個だけを残します。ただし、1時間以内に使ったものはこの上限では削除しません。
 - 起動中のSimulatorは、所有するworktreeがすべて消えた場合だけ停止して削除します。所有するworktreeがすべて別ブランチに切り替わっている場合（フォルダの使い回し）は停止だけを行い、次回の確認で停止中の規則により削除します。detached HEADやGitの判定に失敗したworktreeは切り替えとみなしません。存在するworktreeがすべてマージ済みの起動中のSimulatorも、1時間以上使われていなければ、同じ確認で停止して削除します。Orchardの実行（run）が接続されている場合は残します。ただし、ブランチ自身のコミットがマージコミットかsquashでマージ済みなら、`orchard stop` と同じ方法でrunを先に止めてから削除します。端末自身のデータを開いているプロセスだけを利用中とみなし、worktreeを開いたままのシェルやエージェントのセッションなどは根拠にしません。起動中のSimulatorは、端末自身の入力ログで30分間タッチもキー入力もなく、Orchardでの最後の利用（run・`device-use`・起動のうち最も遅いもの）からも30分たっていれば停止します。アプリが動いていても止めます。Orchardのrunが接続されている場合は、`orchard stop` と同じ方法で先にrunを止めます。ログを読めない場合は入力があったとみなし、スクリーンショットを撮るだけでは利用とみなしません。所有するworktreeがすべてマージ済みの端末は、マージ済みの規則に任せます。ここで行うのは停止だけで、その後は停止中の規則（1日使われなければ削除など）に従います。それ以外で起動中のものは残し、古さだけでは削除しません。停止後も外部の利用がないかを再確認し、利用があれば停止したまま残します。停止済みのSimulatorのデータディレクトリから動き続けているプロセスは、削除前に終了させます。終了できないプロセスが残った場合は削除しません。標準名の端末、専用base、名前を変更した端末、所有者が分からない端末は保護します。
 - 削除するSimulatorのDevice Hubのウィンドウは、名前とruntimeが一意に一致する独立したcompactウィンドウだけを、macOSのアクセシビリティで閉じます。`simctl shutdown`・`delete`だけではウィンドウは閉じません。`orchard`を実行するアプリにアクセシビリティの許可がない場合や、タブ・fullウィンドウ・識別できないウィンドウの場合は閉じずに整理を続け、レポートに`window-left-open`を残し、次回のcleanupで閉じ直します。Device Hub全体は終了しません。
-- Orchardのビルド・Simulator準備・インストール中はロックで保護します。コンソール接続だけでは、worktree消失後の端末を保持し続けません。外部のテストなどで端末を使う場合は`orchard device-use --simulator <UDID> -- xcodebuild ... test`のように実行すると、終了まで保護し、最終利用日時も更新します。外部の`xcodebuild`が実行中、Xcodeのビルドサービスが当該DerivedDataを開いている、またはパッケージcheckoutにローカル変更がある場合もDerivedDataの削除を見送ります。
+- Orchardのビルド・Simulator準備・インストール中はロックで保護します。コンソール接続だけでは、worktree消失後の端末を保持し続けません。外部のテストなどで端末を使う場合は`orchard device-use --simulator <UDID> -- xcodebuild ... test`のように実行すると、終了まで保護し、最終利用日時も更新します。外部の`xcodebuild`が実行中（Orchardだけがビルドに使う`Orchard-`のディレクトリは除く）、Xcodeのビルドサービスが当該DerivedDataを開いている、またはパッケージcheckoutにローカル変更がある場合もDerivedDataの削除を見送ります。
 - worktree自体、Gitブランチ、ソースファイルは削除しません。記録したプロジェクトのパスと設定済みリポジトリから所有者を特定し、Codexなど外部にあるworktreeも対象にします。既に消えた外部worktreeは過去の対応記録が必要で、名前だけから所有者を推測しません。
 
 ### Device Hubのウィンドウを閉じるためのアクセシビリティ権限
@@ -141,7 +141,7 @@ orchard runs <id> [--json]   # 特定の Run の詳細 + ログを表示
 orchard runs <id> --log      # その Run のログだけを出力
 orchard stop <id>            # Run を停止し、起動したアプリを終了
 
-# ビルドだけ（run と同じスロットとキャッシュを使用）
+# ビルドだけ（run と同じ DerivedData とキャッシュを使用）
 orchard xcodebuild <xcodebuildの引数> ...
 
 # 端末

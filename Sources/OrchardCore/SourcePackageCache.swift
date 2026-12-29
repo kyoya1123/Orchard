@@ -8,21 +8,28 @@ public struct SourcePackageCache: Sendable {
     let root: URL
     let derivedDataRoot: URL
     let enabled: Bool
+    let managedDerivedData: URL?
 
-    public init() {
+    static let defaultRoot = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/Orchard/SourcePackages-v1")
+
+    /// A managed DerivedData keeps its packages inside, where build scripts look
+    /// for them (`${BUILD_DIR%/Build/*}/SourcePackages`). Its templates sit next
+    /// to it because APFS only clones within a volume.
+    public init(managedDerivedData: URL? = nil) {
         self.init(
-            root: FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Caches/Orchard/SourcePackages-v1"),
-            derivedDataRoot: FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Developer/Xcode/DerivedData"),
-            enabled: ProcessInfo.processInfo.environment["ORCHARD_SPM_CACHE"] != "0"
+            root: managedDerivedData == nil ? Self.defaultRoot : ManagedDerivedData.packageTemplates(),
+            derivedDataRoot: ManagedDerivedData.standardRoot,
+            enabled: ProcessInfo.processInfo.environment["ORCHARD_SPM_CACHE"] != "0",
+            managedDerivedData: managedDerivedData
         )
     }
 
-    init(root: URL, derivedDataRoot: URL, enabled: Bool = true) {
+    init(root: URL, derivedDataRoot: URL, enabled: Bool = true, managedDerivedData: URL? = nil) {
         self.root = root.resolvingSymlinksInPath()
         self.derivedDataRoot = derivedDataRoot.resolvingSymlinksInPath()
         self.enabled = enabled
+        self.managedDerivedData = managedDerivedData
     }
 
     public func withCache<Value: Sendable>(
@@ -128,8 +135,8 @@ public struct SourcePackageCache: Sendable {
         let managed = repositoryCache.appendingPathComponent("worktrees/\(projectID)/SourcePackages")
         // Reuse the project's existing standard Xcode checkout on first use;
         // do not replace, migrate, delete, or deduplicate someone else's files.
-        let packages = FileManager.default.fileExists(atPath: managed.path)
-            ? managed : (existingPackages(for: project) ?? managed)
+        let packages = managedDerivedData?.appendingPathComponent("SourcePackages")
+            ?? (FileManager.default.fileExists(atPath: managed.path) ? managed : (existingPackages(for: project) ?? managed))
         return Context(
             lockfile: lockfile, resolved: resolved, packages: packages,
             repositoryCache: repositoryCache,
@@ -221,7 +228,12 @@ public struct SourcePackageCache: Sendable {
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let stage = parent.appendingPathComponent(".staging-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stage) }
-        try cloneTree(from: source, to: stage, checkCancellation: checkCancellation)
+        // One call for the whole hierarchy takes half a second where one per file
+        // takes over ten. The manual page advises against it because it cannot
+        // be interrupted, which half a second does not need.
+        guard clonefile(source.path, stage.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         try rebase(stage, from: source, to: destination)
         try Task.checkCancellation()
         try checkCancellation()
