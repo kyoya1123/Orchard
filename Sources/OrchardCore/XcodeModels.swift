@@ -91,39 +91,19 @@ public struct XcodeBuildSettings: Sendable {
         let buildSettings: [String: String]
     }
 
-    public var firstRunnableApp: RunnableApp? {
-        runnableEntries().first.map { entry in
+    /// With several apps, the one built by the scheme's Run target (or else a
+    /// target named like the scheme) is used, and none is guessed when neither matches.
+    public func runnableApp(scheme: String, launchTarget: String?) -> RunnableApp? {
+        let candidates = runnableEntries()
+        let chosen = candidates.count == 1
+            ? candidates.first
+            : candidates.first { $0.entry["TARGET_NAME"] == (launchTarget ?? scheme) }
+        return chosen.map { entry in
             RunnableApp(
                 appURL: URL(fileURLWithPath: entry.targetBuildDirectory).appendingPathComponent(entry.wrapperName),
                 bundleIdentifier: entry.bundleIdentifier
             )
         }
-    }
-
-    /// The scheme's app, relocated from `BUILD_DIR` into a copy of the build's
-    /// `Build/Products` directory. With several apps, the one built by the
-    /// scheme's Run target (or else a target named like the scheme) is used, and
-    /// none is guessed when neither matches.
-    public func runnableApp(inProducts products: URL, scheme: String, launchTarget: String?) -> RunnableApp? {
-        let candidates = runnableEntries()
-        let chosen = candidates.count == 1
-            ? candidates.first
-            : candidates.first { $0.entry["TARGET_NAME"] == (launchTarget ?? scheme) }
-        guard let entry = chosen,
-              let buildDirectory = entry.entry["BUILD_DIR"], !buildDirectory.isEmpty else {
-            return nil
-        }
-        let build = URL(fileURLWithPath: buildDirectory).standardizedFileURL.pathComponents
-        let target = URL(fileURLWithPath: entry.targetBuildDirectory).standardizedFileURL.pathComponents
-        guard target.count >= build.count, Array(target.prefix(build.count)) == build else {
-            return nil
-        }
-        let directory = target.dropFirst(build.count)
-            .reduce(products) { $0.appendingPathComponent($1, isDirectory: true) }
-        return RunnableApp(
-            appURL: directory.appendingPathComponent(entry.wrapperName),
-            bundleIdentifier: entry.bundleIdentifier
-        )
     }
 
     private func runnableEntries() -> [(

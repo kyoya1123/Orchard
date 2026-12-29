@@ -41,6 +41,7 @@ public struct ArtifactCleanup: Sendable {
     static let simulatorRetention: TimeInterval = 86400
     static let bootedMergedGrace: TimeInterval = 3600
     static let bootedIdleGrace: TimeInterval = 1800
+    static let managedDerivedDataGrace: TimeInterval = 3600
     static let squashSearchLimit = 300
     static let fullPassInterval: TimeInterval = 3600
 
@@ -75,10 +76,10 @@ public struct ArtifactCleanup: Sendable {
 
     public init() {
         self.init(store: ArtifactStore(),
-                  derivedData: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Developer/Xcode/DerivedData"),
+                  derivedData: ManagedDerivedData.standardRoot,
                   devices: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Developer/CoreSimulator/Devices"),
-                  sourcePackages: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/Orchard/SourcePackages-v1"),
-                  products: XcslotBuilder.defaultProductsRoot,
+                  sourcePackages: SourcePackageCache.defaultRoot,
+                  products: BuildProducts.defaultRoot,
                   runtimeMaintenance: { await SimulatorBaseService().maintain() },
                   closeWindow: { try await DeviceWindowCloser.close(name: $0, runtime: $1, deviceType: $2, uniqueDevice: $3) },
                   closeDeletedWindows: { try await DeviceWindowCloser.closeDeleted(name: $0) },
@@ -158,7 +159,9 @@ public struct ArtifactCleanup: Sendable {
                     .run(apply: apply, excluded: { excluded(path: $0, settings: settings) }, report: &report)
             }
             if scope == .all || scope == .sourcePackages {
-                try await cleanSourcePackages(owners: owners, settings: settings, apply: apply, report: &report)
+                for root in [sourcePackages, ManagedDerivedData.packageTemplates(root: derivedData)].compactMap({ $0 }) {
+                    try await cleanSourcePackages(in: root, owners: owners, settings: settings, apply: apply, report: &report)
+                }
             }
         } catch {
             report.error = String(describing: error)
@@ -306,11 +309,13 @@ public struct ArtifactCleanup: Sendable {
         }
     }
 
-    private func externallyUsed(_ directory: URL) async throws -> Bool {
+    /// Only Orchard builds in a managed directory, and its lease already covers
+    /// those, so an unrelated `xcodebuild` does not postpone the collection.
+    private func externallyUsed(_ directory: URL, managed: Bool) async throws -> Bool {
         var buildServices: [String] = []
         for process in try await processes() {
             let name = URL(fileURLWithPath: process.path).lastPathComponent
-            if name == "xcodebuild" { return true }
+            if name == "xcodebuild", !managed { return true }
             if Self.buildServiceNames.contains(name) { buildServices.append(process.pid) }
         }
         guard !buildServices.isEmpty else { return false }
@@ -324,35 +329,45 @@ public struct ArtifactCleanup: Sendable {
         // a symlink URL, and lsof reports open files by their real path.
         let derivedData = derivedData.resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: derivedData.path) else { return }
+        let managedOwners = Dictionary(owners.map { (ManagedDerivedData.name(forProjectPath: $0.owner.projectPath), $0.owner) },
+                                       uniquingKeysWith: { first, _ in first })
+        let overLimit = try managedOverLimit(in: derivedData, owners: managedOwners)
         for directory in try FileManager.default.contentsOfDirectory(at: derivedData,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
             do {
                 let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 guard values.isDirectory == true, values.isSymbolicLink != true,
-                      let path = try workspace(in: directory), let owner = owner(for: path, known: owners),
+                      let owner = try managedOwners[directory.lastPathComponent]
+                          ?? workspace(in: directory).flatMap({ owner(for: $0, known: owners) }),
                       !excluded(owner, settings: settings) else { continue }
                 guard let lease = try ArtifactLease.tryAcquire(store.projectLock(owner.projectPath)) else {
                     report.actions.append(.init(target: directory.path, reason: "active-build", outcome: "preserved")); continue
                 }
                 defer { lease.close() }
-                guard try workspace(in: directory) == path else { continue }
-                let exists = try worktreeExists(owner)
-                guard try !exists || (lastBuild(in: directory, owner: owner)).map({ $0 <= now().timeIntervalSince1970 - Self.retention }) == true else { continue }
-                let reason = exists ? "unused-7-days" : "missing-worktree"
-                guard try await !externallyUsed(directory) else {
+                let managed = managedOwners[directory.lastPathComponent] != nil
+                // The usage may have changed since the limit was evaluated, so
+                // it is checked again under the lease.
+                func currentReason() throws -> String? {
+                    guard try managed || workspace(in: directory) == owner.projectPath else { return nil }
+                    guard try worktreeExists(owner) else { return "missing-worktree" }
+                    guard let age = try lastBuild(in: directory, owner: owner).map({ now().timeIntervalSince1970 - $0 }) else { return nil }
+                    if age >= Self.retention { return "unused-7-days" }
+                    return overLimit.contains(directory.lastPathComponent) && age >= Self.managedDerivedDataGrace ? "over-limit" : nil
+                }
+                guard let reason = try currentReason() else { continue }
+                guard try await !externallyUsed(directory, managed: managed) else {
                     report.actions.append(.init(target: directory.path, reason: "external-build", outcome: "preserved")); continue
                 }
                 guard try await packagesAreUnmodified(in: directory) else {
                     report.actions.append(.init(target: directory.path, reason: "modified-packages", outcome: "preserved")); continue
                 }
                 if apply {
-                    guard try await !externallyUsed(directory) else {
+                    guard try await !externallyUsed(directory, managed: managed) else {
                         report.actions.append(.init(target: directory.path, reason: "external-build", outcome: "preserved")); continue
                     }
                     // Recheck after subprocesses. Moving aside under the lease
                     // is fast; slow recursive removal runs after releasing it.
-                    guard try workspace(in: directory) == path,
-                          try !worktreeExists(owner) || (lastBuild(in: directory, owner: owner)).map({ $0 <= now().timeIntervalSince1970 - Self.retention }) == true else { continue }
+                    guard try currentReason() != nil else { continue }
                     let trash = derivedData.appendingPathComponent(".orchard-cleanup-\(UUID().uuidString)")
                     let receipt = store.root.appendingPathComponent("trash/\(trash.lastPathComponent).json")
                     try store.write(Trash(path: trash.path), to: receipt)
@@ -366,6 +381,15 @@ public struct ArtifactCleanup: Sendable {
                 report.actions.append(.init(target: directory.path, reason: String(describing: error), outcome: "preserved"))
             }
         }
+    }
+
+    private func managedOverLimit(in root: URL, owners: [String: ArtifactOwner]) throws -> Set<String> {
+        let used = try owners.compactMap { name, owner -> (name: String, at: Double)? in
+            let directory = root.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
+            return (name, try lastBuild(in: directory, owner: owner) ?? 0)
+        }
+        return Set(used.sorted { $0.at > $1.at }.dropFirst(ManagedDerivedData.limit).map(\.name))
     }
 
     /// Branch Simulators are deleted per worktree, so keying products by
@@ -839,9 +863,9 @@ public struct ArtifactCleanup: Sendable {
         }
     }
 
-    private func cleanSourcePackages(owners: [ArtifactProject], settings: Settings, apply: Bool,
+    private func cleanSourcePackages(in sourcePackages: URL, owners: [ArtifactProject], settings: Settings, apply: Bool,
                                      report: inout CleanupReport) async throws {
-        guard let sourcePackages, FileManager.default.fileExists(atPath: sourcePackages.path) else { return }
+        guard FileManager.default.fileExists(atPath: sourcePackages.path) else { return }
         func ordinary(_ url: URL) throws -> Bool {
             let value = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             return value.isDirectory == true && value.isSymbolicLink != true

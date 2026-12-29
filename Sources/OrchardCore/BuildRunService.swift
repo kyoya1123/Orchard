@@ -58,18 +58,10 @@ public final class BuildRunService: @unchecked Sendable {
             ? SimSlimService.slimTaskIfNeeded(udid: destination.id, log: commandLog)
             : nil
 
-        let app: RunnableApp
-        if let xcslot = await XcslotBuilder.forProject(project) {
-            app = try await buildWithXcslot(
-                xcslot, project: project, scheme: scheme, destination: destination,
-                progress: progress, commandLog: commandLog
-            )
-        } else {
-            app = try await buildWithPackageCache(
-                project: project, scheme: scheme, destination: destination,
-                progress: progress, commandLog: commandLog
-            )
-        }
+        let app = try await build(
+            project: project, scheme: scheme, destination: destination,
+            progress: progress, commandLog: commandLog
+        )
         try throwIfStopped()
 
         launchedApp = app
@@ -99,67 +91,7 @@ public final class BuildRunService: @unchecked Sendable {
         }
     }
 
-    /// Resolves packages in the slot only: neither the build nor its settings
-    /// touch the worktree's packages, so `SourcePackageCache` is not involved.
-    private func buildWithXcslot(
-        _ xcslot: XcslotBuilder,
-        project: XcodeProject,
-        scheme: String,
-        destination: XcodeDestination,
-        progress: @Sendable @escaping (String) -> Void,
-        commandLog: @Sendable @escaping (String) -> Void
-    ) async throws -> RunnableApp {
-        try throwIfStopped()
-        progress("Building")
-        xcslot.pruneStaleProducts(keeping: destination)
-        let arguments = xcslot.arguments(project: project, scheme: scheme, destination: destination)
-        commandLog("$ xcslot \(arguments.joined(separator: " "))\n")
-        do {
-            try await runStreamingCapturingFailure(
-                executableURL: xcslot.executableURL,
-                arguments: arguments,
-                currentDirectoryURL: project.rootURL,
-                log: commandLog
-            )
-        } catch let failure as CommandFailure {
-            throw failure.orchardError(prefix: "xcslot:")
-        }
-        try throwIfStopped()
-
-        progress("Resolving build product")
-        let settingsArguments = xcslot.buildSettingsArguments(project: project, scheme: scheme, destination: destination)
-        commandLog("$ xcslot \(settingsArguments.joined(separator: " "))\n")
-        let outputURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("OrchardBuildSettings-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: outputURL) }
-        do {
-            try await runStreamingCapturingFailure(
-                executableURL: xcslot.executableURL,
-                arguments: settingsArguments,
-                currentDirectoryURL: project.rootURL,
-                log: commandLog,
-                standardOutputURL: outputURL
-            )
-        } catch let failure as CommandFailure {
-            throw failure.orchardError(prefix: "xcslot:")
-        }
-        try throwIfStopped()
-
-        let settings = try XcodeBuildSettings(json: Data(contentsOf: outputURL))
-        guard let app = settings.runnableApp(
-            inProducts: xcslot.productsDirectory(for: destination),
-            scheme: scheme,
-            launchTarget: XcodeSchemeFile.launchTarget(project: project, scheme: scheme)
-        ) else {
-            throw Self.missingAppError
-        }
-        guard FileManager.default.fileExists(atPath: app.appURL.path) else {
-            throw OrchardError.message("ビルド成果物 \(app.appURL.path) が見つかりませんでした。")
-        }
-        return app
-    }
-
-    private func buildWithPackageCache(
+    private func build(
         project: XcodeProject,
         scheme: String,
         destination: XcodeDestination,
@@ -167,35 +99,72 @@ public final class BuildRunService: @unchecked Sendable {
         commandLog: @Sendable @escaping (String) -> Void
     ) async throws -> RunnableApp {
         progress("Preparing Swift packages")
-        return try await SourcePackageCache().withCache(
+        return try await BuildSession.run(
             project: project,
+            waiting: progress,
             checkCancellation: { try self.throwIfStopped() },
             log: commandLog
-        ) { packageArguments -> RunnableApp in
+        ) { session in
             try self.throwIfStopped()
             progress("Building")
-            let buildArguments = project.xcodebuildArguments + packageArguments + [
+            let common = project.xcodebuildArguments + session.locationArguments + [
                 "-scheme", scheme,
-                "-destination", destination.xcodebuildDestination,
-                "build"
+                "-destination", destination.xcodebuildDestination
             ]
-            commandLog("$ xcodebuild \(buildArguments.joined(separator: " "))\n")
-            try await self.runStreaming(
-                executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
-                arguments: buildArguments,
-                currentDirectoryURL: project.rootURL,
-                log: commandLog
+            try await self.runXcodebuild(
+                common + session.buildSettings + ["build"],
+                project: project, buildLog: session.logURL.map(BuildLog.init), commandLog: commandLog
             )
             try self.throwIfStopped()
+
             progress("Resolving build product")
-            let settings = try await XcodeService().buildSettings(
-                project: project, scheme: scheme, destination: destination,
-                packageArguments: packageArguments
+            let settingsURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("OrchardBuildSettings-\(UUID().uuidString).json")
+            defer { try? FileManager.default.removeItem(at: settingsURL) }
+            try await self.runXcodebuild(
+                common + ["-showBuildSettings", "-json"],
+                project: project, commandLog: commandLog, standardOutputURL: settingsURL
             )
-            guard let app = settings.firstRunnableApp else {
+            try self.throwIfStopped()
+
+            let settings = try XcodeBuildSettings(json: Data(contentsOf: settingsURL))
+            guard let app = settings.runnableApp(
+                scheme: scheme, launchTarget: XcodeSchemeFile.launchTarget(project: project, scheme: scheme)
+            ) else {
                 throw Self.missingAppError
             }
-            return app
+            guard FileManager.default.fileExists(atPath: app.appURL.path) else {
+                throw OrchardError.message("ビルド成果物 \(app.appURL.path) が見つかりませんでした。")
+            }
+            let products = BuildProducts()
+            products.pruneStale(keeping: destination)
+            return try products.keep(app, for: destination)
+        }
+    }
+
+    private func runXcodebuild(
+        _ arguments: [String],
+        project: XcodeProject,
+        buildLog: BuildLog? = nil,
+        commandLog: @Sendable @escaping (String) -> Void,
+        standardOutputURL: URL? = nil
+    ) async throws {
+        commandLog("$ xcodebuild \(arguments.joined(separator: " "))\n")
+        do {
+            try await runStreamingCapturingFailure(
+                executableURL: URL(fileURLWithPath: "/usr/bin/xcodebuild"),
+                arguments: arguments,
+                currentDirectoryURL: project.rootURL,
+                log: {
+                    buildLog?.append($0)
+                    commandLog($0)
+                },
+                standardOutputURL: standardOutputURL
+            )
+        } catch let failure as CommandFailure {
+            // A delegated run keeps no build output, so the path is all it can report.
+            guard let buildLog else { throw failure.orchardError }
+            throw OrchardError.message("Command failed with exit code \(failure.exitCode).\nBuild log: \(buildLog.url.path)")
         }
     }
 
@@ -663,14 +632,6 @@ private struct CommandFailure: Error {
     var orchardError: OrchardError {
         OrchardError.message("Command failed with exit code \(exitCode).")
     }
-
-    /// A wrapper's own setup failures (as opposed to the wrapped build failing)
-    /// are explained only by its prefixed lines, which quiet runs don't show.
-    func orchardError(prefix: String) -> OrchardError {
-        let lines = outputTail.split(separator: "\n").filter { $0.hasPrefix(prefix) }.suffix(3)
-        guard !lines.isEmpty else { return orchardError }
-        return OrchardError.message("Command failed with exit code \(exitCode).\n" + lines.joined(separator: "\n"))
-    }
 }
 
 /// Keeps the last `limit` characters of a command's combined output so a
@@ -736,4 +697,25 @@ private struct DeviceProcessesResponse: Decodable {
 private struct DeviceProcess: Decodable {
     let executable: String
     let processIdentifier: Int
+}
+
+/// The last build's output. Both pipe readability handlers write to it from
+/// their own queues, hence the lock.
+private final class BuildLog: @unchecked Sendable {
+    let url: URL
+    private let lock = NSLock()
+    private let handle: FileHandle?
+
+    init(url: URL) {
+        self.url = url
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        handle = try? FileHandle(forWritingTo: url)
+    }
+
+    func append(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        try? handle?.write(contentsOf: Data(text.utf8))
+    }
 }
